@@ -471,12 +471,23 @@
     view: function (vnode) {
       var st = vnode.state
       var singleOnly = vnode.attrs.singleOnly !== false
-      var stats = buildStats(
-        vnode.attrs.matches,
-        vnode.attrs.getJourneys,
-        vnode.attrs.nameFor,
-        singleOnly
-      )
+      // buildStats walks every filtered match. Cache it until the filtered
+      // list actually changes so redraws (selection, resize, etc.) don't
+      // rescan 200k+ matches.
+      var cached = st._statsCache
+      if (!cached || cached.matches !== vnode.attrs.matches || cached.singleOnly !== singleOnly) {
+        cached = st._statsCache = {
+          matches: vnode.attrs.matches,
+          singleOnly: singleOnly,
+          stats: buildStats(
+            vnode.attrs.matches,
+            vnode.attrs.getJourneys,
+            vnode.attrs.nameFor,
+            singleOnly
+          )
+        }
+      }
+      var stats = cached.stats
       st.stats = stats
 
       // The drilled journey may disappear when filters change; fall back to

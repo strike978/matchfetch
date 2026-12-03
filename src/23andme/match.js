@@ -432,8 +432,7 @@
 
   var MatchDetail = {
     oninit: function () {
-      DB.getSession(guid, '23andme').then(function (session) {
-        var m2 = session && session.matches && session.matches[sampleId]
+      DB.getMatch(guid, sampleId, '23andme').then(function (m2) {
         if (!m2) {
           document.getElementById('content').innerHTML = '<div class="error">No data found for this match. Fetch match details from the 23andMe page first.</div>'
           return

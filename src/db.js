@@ -7,9 +7,204 @@ var DB = (function() {
         Ancestry: 'guid',
         TwentyThreeAndMe: 'guid',
     });
+    // Matches live in their own tables. A profile record used to embed every
+    // match, so a 200k-match profile meant every read (or one-match update)
+    // cloned a huge object. Splitting keeps profile reads tiny and lets a
+    // single match be read/updated on its own.
+    db.version(3).stores({
+        Ancestry: 'guid',
+        TwentyThreeAndMe: 'guid',
+        AncestryMatches: '[guid+sampleId], guid',
+        TwentyThreeAndMeMatches: '[guid+sampleId], guid',
+    }).upgrade(function(tx) {
+        _migrationProgress = { doneProfiles: 0, totalProfiles: 0, doneMatches: 0, lastPaint: 0, failed: false }
+        scheduleMigrationOverlay()
+        return splitStoredMatches(tx.table('Ancestry'), tx.table('AncestryMatches'), _migrationProgress)
+            .then(function() {
+                return splitStoredMatches(tx.table('TwentyThreeAndMe'), tx.table('TwentyThreeAndMeMatches'), _migrationProgress);
+            }).then(function() {
+                hideMigrationOverlay();
+            }, function(err) {
+                _migrationProgress.failed = true;
+                hideMigrationOverlay();
+                throw err;
+            });
+    });
 
     function table(provider) {
         return provider === '23andme' ? db.TwentyThreeAndMe : db.Ancestry;
+    }
+
+    function matchesTable(provider) {
+        return provider === '23andme' ? db.TwentyThreeAndMeMatches : db.AncestryMatches;
+    }
+
+    function matchKey(guid, sampleId) { return [guid, String(sampleId)]; }
+
+    var _migrationOverlay = null
+    var _migrationOverlayTimer = null
+    var _migrationProgress = { doneProfiles: 0, totalProfiles: 0, doneMatches: 0, lastPaint: 0, failed: false }
+
+    function canShowMigrationOverlay() {
+        return typeof document !== 'undefined' && document && document.body && typeof document.createElement === 'function'
+    }
+
+    function updateMigrationOverlay(force) {
+        if (!_migrationOverlay) return
+        var now = Date.now()
+        if (!force && now - _migrationProgress.lastPaint < 120) return
+        _migrationProgress.lastPaint = now
+        try {
+            var p = _migrationProgress
+            var label = 'Preparing your local data\u2026'
+            if (p.totalProfiles > 0) {
+                var cur = Math.min(p.doneProfiles + 1, p.totalProfiles)
+                label = 'Profile ' + cur + ' of ' + p.totalProfiles
+            }
+            if (p.doneMatches > 0) label += ' \u2014 ' + p.doneMatches.toLocaleString() + ' matches updated'
+            var textEl = typeof document.getElementById === 'function' ? document.getElementById('mfMigrationText') : null
+            if (textEl) textEl.textContent = label
+        } catch (e) { }
+    }
+
+    function showMigrationOverlay() {
+        if (!canShowMigrationOverlay() || _migrationOverlay) return
+        try {
+            var el = document.createElement('div')
+            el.id = 'mfMigrationOverlay'
+            el.innerHTML = '<div style="position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(2,6,23,.84);backdrop-filter:blur(3px);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#e2e8f0">' +
+                '<div style="width:min(430px,90vw);background:#0f172a;border:1px solid #1e293b;border-radius:14px;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.55);text-align:center">' +
+                '<div style="width:42px;height:42px;margin:0 auto 14px;border:3px solid #1e293b;border-top-color:#3b82f6;border-radius:50%;animation:mfspin .9s linear infinite"></div>' +
+                '<div style="font-size:16px;font-weight:700;margin-bottom:6px">Updating MatchFetch data</div>' +
+                '<div style="font-size:12px;line-height:1.5;color:#94a3b8">This one-time upgrade keeps very large match lists fast. Please keep this tab open.</div>' +
+                '<div id="mfMigrationText" style="margin-top:12px;font-size:12px;font-weight:600;color:#cbd5e1">Preparing your local data\u2026</div>' +
+                '<div style="height:4px;background:#1e293b;border-radius:4px;overflow:hidden;margin-top:10px"><div style="height:100%;width:30%;background:#3b82f6;border-radius:4px;animation:mfmig 1.4s ease-in-out infinite"></div></div>' +
+                '<style>@keyframes mfspin{to{transform:rotate(360deg)}}@keyframes mfmig{0%{margin-left:-35%}100%{margin-left:105%}}</style>' +
+                '</div></div>'
+            document.body.appendChild(el)
+            _migrationOverlay = el
+            updateMigrationOverlay(true)
+        } catch (e) { }
+    }
+
+    function scheduleMigrationOverlay() {
+        if (!canShowMigrationOverlay() || _migrationOverlay || _migrationOverlayTimer) return
+        _migrationOverlayTimer = setTimeout(function () {
+            _migrationOverlayTimer = null
+            showMigrationOverlay()
+        }, 250)
+    }
+
+    function hideMigrationOverlay() {
+        if (_migrationOverlayTimer) {
+            clearTimeout(_migrationOverlayTimer)
+            _migrationOverlayTimer = null
+        }
+        if (_migrationOverlay) {
+            try {
+                if (_migrationOverlay.parentNode) _migrationOverlay.parentNode.removeChild(_migrationOverlay)
+            } catch (e) { }
+            _migrationOverlay = null
+        }
+    }
+
+    function rowFromMatch(guid, sampleId, match) {
+        var row = {};
+        if (match) {
+            for (var k in match) {
+                if (Object.prototype.hasOwnProperty.call(match, k)) row[k] = match[k];
+            }
+        }
+        row.guid = guid;
+        row.sampleId = String(sampleId);
+        return row;
+    }
+
+    function matchFromRow(row) {
+        var sid = row.sampleId;
+        delete row.guid;
+        delete row.sampleId;
+        return { sampleId: sid, match: row };
+    }
+
+    function migrateMatch(m) {
+        if (m && m.regions && Array.isArray(m.regions)) {
+            var v = String(m.version || '2025');
+            var arr = m.regions;
+            m.regions = {};
+            m.regions[v] = arr;
+        }
+        return m;
+    }
+
+    function bulkPutChunks(tbl, rows, size) {
+        size = size || 2000;
+        var i = 0;
+        function next() {
+            if (i >= rows.length) return Promise.resolve();
+            var chunk = rows.slice(i, i + size);
+            i += size;
+            return tbl.bulkPut(chunk).then(next);
+        }
+        return next();
+    }
+
+    function ensureProfile(tbl, guid) {
+        return tbl.get(guid).then(function(rec) {
+            if (!rec) {
+                rec = { guid: guid };
+            } else if (rec.matches !== undefined) {
+                delete rec.matches;
+            } else {
+                return;
+            }
+            return tbl.put(rec);
+        });
+    }
+
+    function splitStoredMatches(profilesTbl, matchesTbl, progress) {
+        progress = progress || _migrationProgress;
+        return profilesTbl.toCollection().primaryKeys().then(function(profileKeys) {
+            progress.totalProfiles += profileKeys.length;
+            updateMigrationOverlay();
+            var pi = 0;
+            function nextProfile() {
+                if (pi >= profileKeys.length) return Promise.resolve();
+                var guid = profileKeys[pi++];
+                return profilesTbl.get(guid).then(function(rec) {
+                    if (!rec || !rec.matches) {
+                        progress.doneProfiles++;
+                        updateMigrationOverlay();
+                        return;
+                    }
+                    var keys = Object.keys(rec.matches);
+                    var i = 0;
+                    function nextChunk() {
+                        if (i >= keys.length) {
+                            delete rec.matches;
+                            return profilesTbl.put(rec).then(function() {
+                                progress.doneProfiles++;
+                                updateMigrationOverlay();
+                            });
+                        }
+                        var chunkKeys = keys.slice(i, i + 2000);
+                        i += 2000;
+                        var rows = [];
+                        for (var k = 0; k < chunkKeys.length; k++) {
+                            var sid = chunkKeys[k];
+                            var m = rec.matches[sid];
+                            if (!m) continue;
+                            rows.push(rowFromMatch(guid, sid, migrateMatch(m)));
+                        }
+                        progress.doneMatches += rows.length;
+                        updateMigrationOverlay();
+                        return matchesTbl.bulkPut(rows).then(nextChunk);
+                    }
+                    return nextChunk();
+                }).then(nextProfile);
+            }
+            return nextProfile();
+        });
     }
 
     function readFileInChunks(file, onText, onEnd, onError) {
@@ -262,10 +457,56 @@ var DB = (function() {
         return existing;
     }
 
-    function streamTable(tbl, name, isFirst, write) {
+    function streamTable(tbl, matchesTbl, name, isFirst, write) {
         var PAGE = 1000;
         var first = true;
         var count = 0;
+        function writeRecord(rec) {
+            var prefix = first ? '' : ',';
+            first = false;
+            var meta = {};
+            var keys = Object.keys(rec);
+            for (var k = 0; k < keys.length; k++) {
+                if (keys[k] !== 'matches') meta[keys[k]] = rec[keys[k]];
+            }
+            var metaText = JSON.stringify(meta);
+            count++;
+            var head = prefix + metaText.substring(0, metaText.length - 1) + ',"matches":{';
+            return write(head).then(function() {
+                return matchesTbl.where('guid').equals(rec.guid).toArray();
+            }).then(function(rows) {
+                // Stream match entries in chunks. Building one JSON string for
+                // a 200k-match profile exceeds V8's max string length and
+                // throws "Invalid string length".
+                var buf = '';
+                var firstEntry = true;
+                function appendEntry(sid, row) {
+                    buf += (firstEntry ? '' : ',') + JSON.stringify(sid) + ':' + JSON.stringify(row);
+                    firstEntry = false;
+                    if (buf.length >= 512 * 1024) {
+                        write(buf);
+                        buf = '';
+                    }
+                }
+                if (rows.length) {
+                    for (var i = 0; i < rows.length; i++) {
+                        var row = rows[i];
+                        var sid = row.sampleId;
+                        delete row.guid;
+                        delete row.sampleId;
+                        appendEntry(sid, row);
+                    }
+                } else if (rec.matches) {
+                    // Defensive fallback for a record that still has embedded
+                    // matches.
+                    var legacyKeys = Object.keys(rec.matches);
+                    for (var k = 0; k < legacyKeys.length; k++) appendEntry(legacyKeys[k], rec.matches[legacyKeys[k]]);
+                }
+                delete rec.matches;
+                if (buf) write(buf);
+                return write('}}');
+            });
+        }
         function streamKeys(keys) {
             var i = 0;
             function next() {
@@ -275,12 +516,7 @@ var DB = (function() {
                 return tbl.bulkGet(chunk).then(function(records) {
                     return records.reduce(function(p, rec) {
                         if (!rec) return p;
-                        return p.then(function() {
-                            count++;
-                            var text = (first ? '' : ',') + JSON.stringify(rec);
-                            first = false;
-                            return write(text);
-                        });
+                        return p.then(function() { return writeRecord(rec); });
                     }, Promise.resolve()).then(next);
                 });
             }
@@ -357,10 +593,10 @@ var DB = (function() {
                 pickerWritable = w;
                 return writer('{');
             }).then(function() {
-                return streamTable(db.Ancestry, 'ancestry', true, writer);
+                return streamTable(db.Ancestry, db.AncestryMatches, 'ancestry', true, writer);
             }).then(function(n) {
                 count += n;
-                return streamTable(db.TwentyThreeAndMe, 'twentyThreeAndMe', false, writer);
+                return streamTable(db.TwentyThreeAndMe, db.TwentyThreeAndMeMatches, 'twentyThreeAndMe', false, writer);
             }).then(function(n) {
                 count += n;
                 return writer('}');
@@ -370,10 +606,10 @@ var DB = (function() {
         }
         blobParts = [];
         return writer('{').then(function() {
-            return streamTable(db.Ancestry, 'ancestry', true, writer);
+            return streamTable(db.Ancestry, db.AncestryMatches, 'ancestry', true, writer);
         }).then(function(n) {
             count += n;
-            return streamTable(db.TwentyThreeAndMe, 'twentyThreeAndMe', false, writer);
+            return streamTable(db.TwentyThreeAndMe, db.TwentyThreeAndMeMatches, 'twentyThreeAndMe', false, writer);
         }).then(function(n) {
             count += n;
             return writer('}');
@@ -385,15 +621,7 @@ var DB = (function() {
     function migrateRecord(rec) {
         if (rec && rec.matches) {
             var sids = Object.keys(rec.matches);
-            for (var i = 0; i < sids.length; i++) {
-                var m = rec.matches[sids[i]];
-                if (m && m.regions && Array.isArray(m.regions)) {
-                    var v = String(m.version || '2025');
-                    var arr = m.regions;
-                    m.regions = {};
-                    m.regions[v] = arr;
-                }
-            }
+            for (var i = 0; i < sids.length; i++) migrateMatch(rec.matches[sids[i]]);
         }
         return rec;
     }
@@ -401,30 +629,60 @@ var DB = (function() {
     return {
         saveSession: function(guid, matchList, profiles, ethnicity, communities, provider) {
             var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    var data = mergeMatchData(existing || { guid: guid, matches: {} }, matchList, profiles, ethnicity, communities);
-                    data.guid = guid;
-                    return t.put(data);
+            var mt = matchesTable(provider);
+            return db.transaction('rw', t, mt, function() {
+                var sidSet = {};
+                function addKeys(obj) {
+                    if (!obj) return;
+                    var keys = Object.keys(obj);
+                    for (var i = 0; i < keys.length; i++) sidSet[keys[i]] = true;
+                }
+                if (matchList) {
+                    for (var mi = 0; mi < matchList.length; mi++) {
+                        if (matchList[mi] && matchList[mi].sampleId) sidSet[matchList[mi].sampleId] = true;
+                    }
+                }
+                addKeys(profiles);
+                addKeys(ethnicity);
+                addKeys(communities);
+                var sids = Object.keys(sidSet);
+                var keys = [];
+                for (var ki = 0; ki < sids.length; ki++) keys.push(matchKey(guid, sids[ki]));
+                return mt.bulkGet(keys).then(function(rows) {
+                    var existing = {};
+                    for (var ri = 0; ri < rows.length; ri++) {
+                        if (!rows[ri]) continue;
+                        var parsed = matchFromRow(rows[ri]);
+                        existing[parsed.sampleId] = parsed.match;
+                    }
+                    var data = mergeMatchData({ guid: guid, matches: existing }, matchList, profiles, ethnicity, communities);
+                    var out = [];
+                    var outKeys = Object.keys(data.matches);
+                    for (var oi = 0; oi < outKeys.length; oi++) {
+                        var m = data.matches[outKeys[oi]];
+                        if (m) out.push(rowFromMatch(guid, outKeys[oi], m));
+                    }
+                    if (!out.length) return ensureProfile(t, guid);
+                    return bulkPutChunks(mt, out).then(function() { return ensureProfile(t, guid); });
                 });
             });
         },
 
         saveMatches: function(guid, matches, provider) {
             var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    var data = existing || { guid: guid, matches: {} };
-                    data.guid = guid;
-                    if (matches) {
-                        for (var mi = 0; mi < matches.length; mi++) {
-                            var m = matches[mi];
-                            if (!m || !m.relative_profile_id) continue;
-                            data.matches[m.relative_profile_id] = m;
-                        }
+            var mt = matchesTable(provider);
+            return db.transaction('rw', t, mt, function() {
+                var rows = [];
+                if (matches) {
+                    for (var mi = 0; mi < matches.length; mi++) {
+                        var m = matches[mi];
+                        var sid = m && (m.sampleId || m.relative_profile_id);
+                        if (!sid) continue;
+                        rows.push(rowFromMatch(guid, sid, m));
                     }
-                    return t.put(data);
-                });
+                }
+                if (!rows.length) return ensureProfile(t, guid);
+                return bulkPutChunks(mt, rows).then(function() { return ensureProfile(t, guid); });
             });
         },
 
@@ -432,8 +690,9 @@ var DB = (function() {
             var t = table(provider);
             return db.transaction('rw', t, function() {
                 return t.get(guid).then(function(existing) {
-                    var data = existing || { guid: guid, matches: {} };
+                    var data = existing || { guid: guid };
                     data.guid = guid;
+                    delete data.matches;
                     data.fetchState = { status: status, mode: mode, params: params, nextPage: nextPage || null };
                     return t.put(data);
                 });
@@ -444,8 +703,9 @@ var DB = (function() {
             var t = table(provider);
             return db.transaction('rw', t, function() {
                 return t.get(guid).then(function(existing) {
-                    var data = existing || { guid: guid, matches: {} };
+                    var data = existing || { guid: guid };
                     data.guid = guid;
+                    delete data.matches;
                     data.fetchOptions = opts;
                     return t.put(data);
                 });
@@ -458,6 +718,7 @@ var DB = (function() {
             return db.transaction('rw', t, function() {
                 return t.get(guid).then(function(existing) {
                     if (!existing) return;
+                    delete existing.matches;
                     existing.profileName = profileName;
                     return t.put(existing);
                 });
@@ -465,103 +726,83 @@ var DB = (function() {
         },
 
         toggleFavorite: function(guid, sampleId, add, provider) {
-            var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing || !existing.matches || !existing.matches[sampleId]) return;
-                    var m = existing.matches[sampleId];
+            var mt = matchesTable(provider);
+            return db.transaction('rw', mt, function() {
+                return mt.get(matchKey(guid, sampleId)).then(function(m) {
+                    if (!m) return;
                     if (!m.tags) m.tags = {};
                     if (add) m.tags['2'] = null;
                     else delete m.tags['2'];
-                    return t.put(existing);
+                    return mt.put(m);
                 });
             });
         },
 
         setJourneys: function(guid, sampleId, branches, provider) {
-            var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing) return;
-                    if (!existing.matches) existing.matches = {};
-                    var m = existing.matches[sampleId] || {};
+            var mt = matchesTable(provider);
+            return db.transaction('rw', mt, function() {
+                return mt.get(matchKey(guid, sampleId)).then(function(m) {
+                    m = m || rowFromMatch(guid, sampleId, {});
                     m.journeys = normalizeJourneys(branches);
-                    existing.matches[sampleId] = m;
-                    return t.put(existing);
+                    return mt.put(m);
                 });
             });
         },
 
         setMatchTag: function(guid, sampleId, tagId, add, provider) {
-            var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing || !existing.matches || !existing.matches[sampleId]) return;
-                    var m = existing.matches[sampleId];
+            var mt = matchesTable(provider);
+            return db.transaction('rw', mt, function() {
+                return mt.get(matchKey(guid, sampleId)).then(function(m) {
+                    if (!m) return;
                     if (!m.tags) m.tags = {};
                     if (add) m.tags[tagId] = null;
                     else delete m.tags[tagId];
-                    return t.put(existing);
+                    return mt.put(m);
                 });
             });
         },
 
         setMatchTags: function(guid, sampleId, tags, provider) {
-            var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing) return;
-                    if (!existing.matches) existing.matches = {};
-                    var m = existing.matches[sampleId] || {};
+            var mt = matchesTable(provider);
+            return db.transaction('rw', mt, function() {
+                return mt.get(matchKey(guid, sampleId)).then(function(m) {
+                    m = m || rowFromMatch(guid, sampleId, {});
                     m.tags = tags || {};
-                    existing.matches[sampleId] = m;
-                    return t.put(existing);
+                    return mt.put(m);
                 });
             });
         },
 
         setMatchClusterCode: function(guid, sampleId, code, provider) {
-            var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing) return;
-                    if (!existing.matches) existing.matches = {};
-                    var m = existing.matches[sampleId] || {};
+            var mt = matchesTable(provider);
+            return db.transaction('rw', mt, function() {
+                return mt.get(matchKey(guid, sampleId)).then(function(m) {
+                    m = m || rowFromMatch(guid, sampleId, {});
                     m.matchClusterCode = code || null;
-                    existing.matches[sampleId] = m;
-                    return t.put(existing);
+                    return mt.put(m);
                 });
             });
         },
 
         setMatchProfile: function(guid, sampleId, profile, provider) {
-            var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing) return;
-                    if (!existing.matches) existing.matches = {};
-                    var m = existing.matches[sampleId] || {};
+            var mt = matchesTable(provider);
+            return db.transaction('rw', mt, function() {
+                return mt.get(matchKey(guid, sampleId)).then(function(m) {
+                    m = m || rowFromMatch(guid, sampleId, {});
                     m.matchName = profile.matchName || null;
                     m.matchNameInitials = profile.matchNameInitials || null;
                     m.displayGender = profile.displayGender || null;
                     m.photoUrl = profile.photoUrl || null;
-                    existing.matches[sampleId] = m;
-                    return t.put(existing);
+                    return mt.put(m);
                 });
             });
         },
 
         removeTagFromAllMatches: function(guid, tagId, provider) {
-            var t = table(provider);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing || !existing.matches) return;
-                    var sids = Object.keys(existing.matches);
-                    for (var i = 0; i < sids.length; i++) {
-                        var m = existing.matches[sids[i]];
-                        if (m && m.tags) delete m.tags[tagId];
-                    }
-                    return t.put(existing);
+            var mt = matchesTable(provider);
+            return db.transaction('rw', mt, function() {
+                return mt.where('guid').equals(guid).modify(function(m) {
+                    if (m && m.tags) delete m.tags[tagId];
                 });
             });
         },
@@ -571,6 +812,7 @@ var DB = (function() {
             return db.transaction('rw', t, function() {
                 return t.get(guid).then(function(existing) {
                     if (!existing) return;
+                    delete existing.matches;
                     delete existing.fetchState;
                     return t.put(existing);
                 });
@@ -578,39 +820,83 @@ var DB = (function() {
         },
 
         deleteVersionRegions: function(guid, version, provider) {
-            var t = table(provider);
+            var mt = matchesTable(provider);
             var v = String(version);
-            return db.transaction('rw', t, function() {
-                return t.get(guid).then(function(existing) {
-                    if (!existing || !existing.matches) return;
-                    var sids = Object.keys(existing.matches);
-                    for (var i = 0; i < sids.length; i++) {
-                        var m = existing.matches[sids[i]];
-                        if (!m || !m.regions) continue;
-                        if (Array.isArray(m.regions)) {
-                            if (String(m.version || '2025') === v) { m.regions = null; m.version = null; }
-                        } else {
-                            delete m.regions[v];
-                            if (Object.keys(m.regions).length === 0) m.regions = null;
-                        }
+            return db.transaction('rw', mt, function() {
+                return mt.where('guid').equals(guid).modify(function(m) {
+                    if (!m || !m.regions) return;
+                    if (Array.isArray(m.regions)) {
+                        if (String(m.version || '2025') === v) { m.regions = null; m.version = null; }
+                    } else {
+                        delete m.regions[v];
+                        if (Object.keys(m.regions).length === 0) m.regions = null;
                     }
-                    return t.put(existing);
                 });
             });
         },
 
         getSession: function(guid, provider) {
-            return table(provider).get(guid).then(function(r) { return r || null; });
+            var t = table(provider);
+            var mt = matchesTable(provider);
+            return t.get(guid).then(function(rec) {
+                var session = rec || null;
+                return mt.where('guid').equals(guid).toArray().then(function(rows) {
+                    var matches = {};
+                    for (var i = 0; i < rows.length; i++) {
+                        var row = rows[i];
+                        var sid = row.sampleId;
+                        delete row.guid;
+                        delete row.sampleId;
+                        matches[sid] = row;
+                    }
+                    // Defensive: if a record still has embedded matches (for
+                    // example an interrupted older migration), use them rather
+                    // than showing an empty profile.
+                    if (!rows.length && rec && rec.matches) {
+                        matches = rec.matches;
+                        delete rec.matches;
+                    }
+                    if (!session && !Object.keys(matches).length) return null;
+                    session = session || { guid: guid };
+                    session.matches = matches;
+                    return session;
+                });
+            });
         },
 
         getAllSessions: function(provider) {
-            return table(provider).toArray().then(function(rows) { return rows || []; });
+            var t = table(provider);
+            var mt = matchesTable(provider);
+            return Promise.all([t.toArray(), mt.toArray()]).then(function(results) {
+                var list = results[0] || [];
+                var rows = results[1] || [];
+                var byGuid = {};
+                for (var s = 0; s < list.length; s++) {
+                    byGuid[list[s].guid] = {};
+                    list[s].matches = byGuid[list[s].guid];
+                }
+                for (var i = 0; i < rows.length; i++) {
+                    var row = rows[i];
+                    var guid = row.guid;
+                    var sid = row.sampleId;
+                    delete row.guid;
+                    delete row.sampleId;
+                    if (!byGuid[guid]) byGuid[guid] = {};
+                    byGuid[guid][sid] = row;
+                }
+                return list;
+            });
         },
 
-        getMatchData: function(guid, sampleId, provider) {
-            return table(provider).get(guid).then(function(session) {
-                if (!session) return null;
-                var m = session.matches && session.matches[sampleId] || null;
+        countMatches: function(guid, provider) {
+            return matchesTable(provider).where('guid').equals(guid).count();
+        },
+
+        getMatch: function(guid, sampleId, provider) {
+            return matchesTable(provider).get(matchKey(guid, sampleId));
+        },
+
+        getMatchData: function(guid, sampleId, provider) {            return matchesTable(provider).get(matchKey(guid, sampleId)).then(function(m) {
                 if (!m) return null;
                 return {
                     profile: { matchName: m.matchName, matchNameInitials: m.matchNameInitials, displayGender: m.displayGender, photoUrl: m.photoUrl },
@@ -629,7 +915,14 @@ var DB = (function() {
         },
 
         deleteSession: function(guid, provider) {
-            return table(provider).delete(guid);
+            var t = table(provider);
+            var mt = matchesTable(provider);
+            return db.transaction('rw', t, mt, function() {
+                return Promise.all([
+                    t.delete(guid),
+                    mt.where('guid').equals(guid).delete()
+                ]);
+            });
         },
 
         exportDatabase: exportDatabase,
@@ -641,37 +934,64 @@ var DB = (function() {
         importDatabase: function(file) {
             var BATCH = 5000;
             return validateExport(file).then(function() {
-                return db.transaction('rw', db.Ancestry, db.TwentyThreeAndMe, function() {
-                    return Promise.all([db.Ancestry.clear(), db.TwentyThreeAndMe.clear()]);
+                return db.transaction('rw', db.Ancestry, db.TwentyThreeAndMe, db.AncestryMatches, db.TwentyThreeAndMeMatches, function() {
+                    return Promise.all([
+                        db.Ancestry.clear(),
+                        db.TwentyThreeAndMe.clear(),
+                        db.AncestryMatches.clear(),
+                        db.TwentyThreeAndMeMatches.clear()
+                    ]);
                 });
             }).then(function() {
                 return new Promise(function(resolve, reject) {
-                    var batches = { ancestry: [], twentyThreeAndMe: [] };
+                    var metaBatches = { ancestry: [], twentyThreeAndMe: [] };
+                    var matchBatches = { ancestry: [], twentyThreeAndMe: [] };
                     var imported = 0;
                     var writeChain = Promise.resolve();
 
-                    function flush(target) {
-                        var b = batches[target];
+                    function flushMeta(target) {
+                        var b = metaBatches[target];
                         if (!b.length) return;
-                        batches[target] = [];
+                        metaBatches[target] = [];
                         imported += b.length;
                         writeChain = writeChain.then(function() {
                             return db[target === 'twentyThreeAndMe' ? 'TwentyThreeAndMe' : 'Ancestry'].bulkPut(b);
                         });
                     }
 
+                    function flushMatches(target) {
+                        var b = matchBatches[target];
+                        if (!b.length) return;
+                        matchBatches[target] = [];
+                        writeChain = writeChain.then(function() {
+                            return db[target === 'twentyThreeAndMe' ? 'TwentyThreeAndMeMatches' : 'AncestryMatches'].bulkPut(b);
+                        });
+                    }
+
                     var scanner = makeStreamParser(function(section, raw) {
                         var parsed = parseRecord(section, raw);
                         if (!parsed) return;
-                        delete parsed.rec.provider;
-                        migrateRecord(parsed.rec);
-                        batches[parsed.target].push(parsed.rec);
-                        if (batches[parsed.target].length >= BATCH) flush(parsed.target);
+                        var rec = parsed.rec;
+                        delete rec.provider;
+                        migrateRecord(rec);
+                        var matches = rec.matches || {};
+                        delete rec.matches;
+                        metaBatches[parsed.target].push(rec);
+                        var keys = Object.keys(matches);
+                        for (var i = 0; i < keys.length; i++) {
+                            var m = matches[keys[i]];
+                            if (!m) continue;
+                            matchBatches[parsed.target].push(rowFromMatch(rec.guid, keys[i], m));
+                        }
+                        if (metaBatches[parsed.target].length >= BATCH) flushMeta(parsed.target);
+                        if (matchBatches[parsed.target].length >= BATCH) flushMatches(parsed.target);
                     }, function(e) { reject(e); });
 
                     readFileInChunks(file, scanner.process, function() {
-                        flush('ancestry');
-                        flush('twentyThreeAndMe');
+                        flushMeta('ancestry');
+                        flushMeta('twentyThreeAndMe');
+                        flushMatches('ancestry');
+                        flushMatches('twentyThreeAndMe');
                         writeChain.then(function() { resolve(imported); }).catch(reject);
                     }, function(e) { reject(e); });
                 });

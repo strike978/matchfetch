@@ -51,8 +51,31 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
 
   function setState(o) { Object.assign(s, o); m.redraw() }
 
-  var _filterCache = { key: '', sorted: [], filtered: [] }
+  var _sortCache = { key: '', baseKey: '', list: null, length: 0, sorted: [] }
+  var _filterCache = { key: '', sorted: null, filtered: [] }
   var _dataVersion = 0
+  var _dataChangeTimer = null
+
+  // Fetches update matches in many small chunks. Bumping the data version on
+  // every chunk forces the whole 200k+ list to be re-sorted each time, so
+  // coalesce those bumps. `immediate` is used when data is removed and the UI
+  // must not keep showing stale matches.
+  function bumpDataVersion(immediate) {
+    if (immediate) {
+      if (_dataChangeTimer) { clearTimeout(_dataChangeTimer); _dataChangeTimer = null }
+      _dataVersion++
+      return
+    }
+    if (_dataChangeTimer) return
+    // While a fetch streams matches in, the list and filter options are
+    // refreshed once when it finishes instead of on every chunk.
+    if (s.isFetching) return
+    _dataChangeTimer = setTimeout(function () {
+      _dataChangeTimer = null
+      _dataVersion++
+      m.redraw()
+    }, 300)
+  }
 
   function friendlyError(msg) {
     if (/Status 30[137]/.test(msg)) return 'Make sure you are logged into Ancestry.com and keep a tab open at https://www.ancestry.com/dna/matches/list, then refresh MatchFetch.'
@@ -107,6 +130,34 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   }
 
   function chunkArray(arr, size) { var c = []; for (var i = 0; i < arr.length; i += size) c.push(arr.slice(i, i + size)); return c }
+
+  // Build (and cache) a sampleId -> match lookup for a match list. Fetching
+  // updates matches in small chunks but used to rescan the whole 200k+ list
+  // for every chunk just to find the handful of rows being processed.
+  var _matchIndexCache = { list: null, length: -1, map: null }
+  function matchIndexFor(list) {
+    if (!list) return {}
+    if (_matchIndexCache.list === list) {
+      if (_matchIndexCache.length === list.length) return _matchIndexCache.map
+      if (_matchIndexCache.map && list.length > _matchIndexCache.length) {
+        for (var i = _matchIndexCache.length; i < list.length; i++) {
+          var added = list[i]
+          if (added && added.sampleId) _matchIndexCache.map[added.sampleId] = added
+        }
+        _matchIndexCache.length = list.length
+        return _matchIndexCache.map
+      }
+    }
+    var map = {}
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i]
+      if (m && m.sampleId) map[m.sampleId] = m
+    }
+    _matchIndexCache.list = list
+    _matchIndexCache.length = list.length
+    _matchIndexCache.map = map
+    return map
+  }
 
   function regionsFileName() {
     var y = s.ethnicityVersion || '2025'
@@ -235,35 +286,56 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     return null
   }
 
-  // True when at least one stored match has regions for the given version.
-  function hasVersionData(matches, version) {
-    if (!matches) return false
-    var v = String(version || s.ethnicityVersion || '2025')
+  var _matchSummaryCache = { sm: undefined, key: '', counts: {}, objectVersions: {}, hasAny: false }
+
+  // Walk the stored matches once and remember per-version counts. Several
+  // helpers below used to do their own full 200k+ pass on every render; with
+  // this cache they all share one pass.
+  function getMatchSummary(matches) {
+    if (!matches) return { counts: {}, objectVersions: {}, hasAny: false }
+    var key = _dataVersion + '|' + (s.ethnicityVersion || '')
+    if (_matchSummaryCache.sm === matches && _matchSummaryCache.key === key) return _matchSummaryCache
+    var counts = {}
+    var objectVersions = {}
+    var hasAny = false
     var keys = Object.keys(matches)
     for (var i = 0; i < keys.length; i++) {
       var m = matches[keys[i]]
       var r = m && m.regions
       if (!r) continue
-      if (Array.isArray(r)) { if (String(m.version || '2025') === v) return true; continue }
-      if (r[v]) return true
+      if (Array.isArray(r)) {
+        if (r.length) hasAny = true
+        var av = String(m.version || '2025')
+        counts[av] = (counts[av] || 0) + 1
+      } else {
+        var rkeys = Object.keys(r)
+        if (rkeys.length) hasAny = true
+        for (var k = 0; k < rkeys.length; k++) {
+          objectVersions[rkeys[k]] = true
+          if (r[rkeys[k]]) counts[rkeys[k]] = (counts[rkeys[k]] || 0) + 1
+        }
+      }
     }
-    return false
+    _matchSummaryCache.sm = matches
+    _matchSummaryCache.key = key
+    _matchSummaryCache.counts = counts
+    _matchSummaryCache.objectVersions = objectVersions
+    _matchSummaryCache.hasAny = hasAny
+    return _matchSummaryCache
+  }
+
+  // True when at least one stored match has regions for the given version.
+  function hasVersionData(matches, version) {
+    if (!matches) return false
+    var v = String(version || s.ethnicityVersion || '2025')
+    return !!getMatchSummary(matches).counts[v]
   }
 
   // True when a stored session has region data for ANY version. This lets a
   // profile fetched under an older build version still show its matches and
   // filtering options, so the user can switch the Version dropdown to view it.
   function hasAnyVersionData(matches) {
-    if (!matches) return false
-    var keys = Object.keys(matches)
-    for (var i = 0; i < keys.length; i++) {
-      var m = matches[keys[i]]
-      var r = m && m.regions
-      if (!r) continue
-      if (Array.isArray(r)) { if (r.length) return true; continue }
-      if (Object.keys(r).length) return true
-    }
-    return false
+    return !!matches && getMatchSummary(matches).hasAny
   }
 
   // True when the Version dropdown is showing the active build version (the
@@ -272,29 +344,11 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     return String(s.regionsVersion || s.ethnicityVersion) === String(s.ethnicityVersion)
   }
 
-  var _cachedVersionCount = { sm: undefined, key: '', count: 0 }
-
   // Number of stored matches that have region data for the given version.
-  // Cached (like getRegionVersions) because it walks every stored match and is
-  // called on each render.
   function countMatchesForVersion(version) {
     if (!s.sessionMatches) return 0
     var v = String(version || s.ethnicityVersion || '2025')
-    var key = v + '|' + _dataVersion
-    if (_cachedVersionCount.sm === s.sessionMatches && _cachedVersionCount.key === key) return _cachedVersionCount.count
-    var count = 0
-    var keys = Object.keys(s.sessionMatches)
-    for (var i = 0; i < keys.length; i++) {
-      var m = s.sessionMatches[keys[i]]
-      var r = m && m.regions
-      if (!r) continue
-      if (Array.isArray(r)) { if (String(m.version || '2025') === v) count++; continue }
-      if (r[v]) count++
-    }
-    _cachedVersionCount.sm = s.sessionMatches
-    _cachedVersionCount.key = key
-    _cachedVersionCount.count = count
-    return count
+    return getMatchSummary(s.sessionMatches).counts[v] || 0
   }
 
   // True when the given match has region data for the given version. Used to
@@ -340,30 +394,17 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     return total < 100
   }
 
-  var _cachedRegionVersions = { sm: undefined, key: '', list: [] }
-
   function getRegionVersions() {
-    // Cached: this walks every stored match, and it is called on every render
-    // (with large match lists that made the filter bar lag on each keystroke).
-    // Recompute only when the data set or the build version actually changes.
-    var key = _dataVersion + '|' + (s.ethnicityVersion || '')
-    if (_cachedRegionVersions.sm === s.sessionMatches && _cachedRegionVersions.key === key) return _cachedRegionVersions.list
+    // Cached via getMatchSummary: this used to walk every stored match on
+    // every render (which made the filter bar lag on each keystroke).
     var versions = {}
     if (s.ethnicityVersion) versions[String(s.ethnicityVersion)] = true
     if (s.sessionMatches) {
-      var sids = Object.keys(s.sessionMatches)
-      for (var i = 0; i < sids.length; i++) {
-        var r = s.sessionMatches[sids[i]] && s.sessionMatches[sids[i]].regions
-        if (!r || Array.isArray(r)) continue
-        var keys = Object.keys(r)
-        for (var k = 0; k < keys.length; k++) versions[keys[k]] = true
-      }
+      var present = getMatchSummary(s.sessionMatches).objectVersions
+      var keys = Object.keys(present)
+      for (var i = 0; i < keys.length; i++) versions[keys[i]] = true
     }
-    var list = Object.keys(versions).sort(function (a, b) { return Number(b) - Number(a) })
-    _cachedRegionVersions.sm = s.sessionMatches
-    _cachedRegionVersions.key = key
-    _cachedRegionVersions.list = list
-    return list
+    return Object.keys(versions).sort(function (a, b) { return Number(b) - Number(a) })
   }
 
   function syncRegionVersions() {
@@ -382,17 +423,9 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   // which always includes the active build version). Used to decide whether a
   // clear should target a single version or wipe the whole profile.
   function getDataVersions() {
-    var versions = {}
-    if (s.sessionMatches) {
-      var sids = Object.keys(s.sessionMatches)
-      for (var i = 0; i < sids.length; i++) {
-        var r = s.sessionMatches[sids[i]] && s.sessionMatches[sids[i]].regions
-        if (!r || Array.isArray(r)) continue
-        var keys = Object.keys(r)
-        for (var k = 0; k < keys.length; k++) versions[keys[k]] = true
-      }
-    }
-    return Object.keys(versions).sort(function (a, b) { return Number(b) - Number(a) })
+    if (!s.sessionMatches) return []
+    var present = getMatchSummary(s.sessionMatches).objectVersions
+    return Object.keys(present).sort(function (a, b) { return Number(b) - Number(a) })
   }
 
   // Remove one version's region data (in memory and in the DB), keeping every
@@ -414,10 +447,16 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
         }
       }
     }
-    _dataVersion++
+    bumpDataVersion(true)
     _cachedRegionOpts = null
     _cachedJourneyOpts = null
     _cachedSubjourneyOpts = {}
+    _regionOptState = null
+    _journeyOptState = null
+    _subjourneyOptState = null
+    _regionOptsDirty = true
+    _journeyOptsDirty = true
+    _subjourneyOptsDirty = {}
     // Region filters belong to the version that was just removed.
     s.filters.regions = [{ region: '', pctMin: null, pctMax: null }]
     s.regionSearch = ''
@@ -460,13 +499,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   function storeMatchData(guid, matchList, targetSids) {
     if (!s.sessionMatches) s.sessionMatches = {}
     if (targetSids) {
-      var tagsIndex = {}
-      if (matchList) {
-        for (var ti = 0; ti < matchList.length; ti++) {
-          var tm = matchList[ti]
-          if (tm && tm.sampleId && tm.tags) tagsIndex[tm.sampleId] = tm.tags
-        }
-      }
+      var matchIndex = matchIndexFor(matchList)
       for (var si = 0; si < targetSids.length; si++) {
         var sid = targetSids[si]
         if (!sid) continue
@@ -477,17 +510,15 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
           s.sessionMatches[sid].displayGender = s.profileData[sid].displayGender
           s.sessionMatches[sid].photoUrl = s.profileData[sid].photoUrl
         }
-        if (tagsIndex[sid]) s.sessionMatches[sid].tags = tagsIndex[sid]
+        var tm = matchIndex[sid]
+        if (tm && tm.tags) s.sessionMatches[sid].tags = tm.tags
         if (s.batchEthnicityData && s.batchEthnicityData[sid]) setSessionRegions(sid, s.batchEthnicityData[sid])
         if (s.batchCommunitiesData && s.batchCommunitiesData[sid]) s.sessionMatches[sid].journeys = s.batchCommunitiesData[sid].branches
       }
       var filteredMatches = []
-      if (matchList) {
-        var sidIndex = {}
-        for (var si = 0; si < targetSids.length; si++) sidIndex[targetSids[si]] = true
-        for (var mi = 0; mi < matchList.length; mi++) {
-          if (sidIndex[matchList[mi].sampleId]) filteredMatches.push(matchList[mi])
-        }
+      for (var fi = 0; fi < targetSids.length; fi++) {
+        var fm = matchIndex[targetSids[fi]]
+        if (fm) filteredMatches.push(fm)
       }
       var fp = {}, fe = {}, fc = {}
       for (var si = 0; si < targetSids.length; si++) {
@@ -496,14 +527,17 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
         if (s.batchEthnicityData && s.batchEthnicityData[sid]) { fe[sid] = s.batchEthnicityData[sid]; fe[sid].version = s.ethnicityVersion || '2025' }
         if (s.batchCommunitiesData && s.batchCommunitiesData[sid]) fc[sid] = s.batchCommunitiesData[sid]
       }
-      _dataVersion++
+      addOptionsFromSids(targetSids)
+      bumpDataVersion()
       setState({ sessionMatches: s.sessionMatches })
       if (typeof DB !== 'undefined') DB.saveSession(guid, filteredMatches, fp, fe, fc)
     } else {
+      var updatedSids = []
       if (matchList) {
         for (var mi = 0; mi < matchList.length; mi++) {
           var sid = matchList[mi].sampleId
           if (!sid) continue
+          updatedSids.push(sid)
           if (!s.sessionMatches[sid]) s.sessionMatches[sid] = {}
           if (s.profileData && s.profileData[sid]) {
             s.sessionMatches[sid].matchName = s.profileData[sid].matchName
@@ -516,7 +550,8 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
           if (matchList[mi].tags) s.sessionMatches[sid].tags = matchList[mi].tags
         }
       }
-      _dataVersion++
+      addOptionsFromSids(updatedSids)
+      bumpDataVersion()
       setState({ sessionMatches: s.sessionMatches })
       if (typeof DB !== 'undefined') DB.saveSession(guid, matchList, s.profileData, s.batchEthnicityData, s.batchCommunitiesData)
     }
@@ -530,6 +565,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     s.batchCommunitiesData = {}
     s.sessionMatches = null
     var allMatches = []
+    var sidIndex = {}
     var desiredCount = mode === 'cmRange' || mode === 'all' ? Infinity : (params.desiredCount || 100)
     var currentPage = 1
     var _progressDone = 0
@@ -575,6 +611,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     }
 
     function finishFetch() {
+      bumpDataVersion(true)
       setState({ fetchMsg: '', fetchPct: '', isFetching: false, fetchComplete: true, buttonLabel: null })
       DB.saveFetchState(guid, 1, mode, params)
       var label = mode === 'cmRange' ? '\u2713 ' + allMatches.length + ' [' + params.range + ' cM]' : mode === 'all' ? '\u2713 ' + allMatches.length + ' all matches' : '\u2713 ' + allMatches.length + '/' + (params.desiredCount || '?') + ' matches'
@@ -608,6 +645,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
           for (var i = 0; i < sids.length; i++) {
             var m = sm[sids[i]]
             allMatches.push({ sampleId: sids[i], relationship: m.relationship || {}, createdDate: m.createdDate || null })
+            sidIndex[sids[i]] = true
             s.profileData[sids[i]] = { matchName: m.matchName, matchNameInitials: m.matchNameInitials, displayGender: m.displayGender, photoUrl: m.photoUrl }
             if (m.journeys) {
               s.batchCommunitiesData[sids[i]] = { branches: m.journeys }
@@ -661,8 +699,6 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
         if (!Array.isArray(matches)) break
 
         var newSids = []
-        var sidIndex = {}
-        for (var i = 0; i < allMatches.length; i++) sidIndex[allMatches[i].sampleId] = true
         var limit = mode === 'cmRange' || mode === 'all' ? Infinity : desiredCount
         for (var i = 0; i < matches.length && allMatches.length < limit; i++) {
           var sid = matches[i].sampleId
@@ -711,6 +747,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
 
       finishFetch()
     } catch (err) {
+      bumpDataVersion(true)
       setState({ isFetching: false, fetchMsg: '' })
       restoreFetchUI(guid)
     }
@@ -720,6 +757,10 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     var allNewSids = []
     var currentPage = 1
     var existingSids = {}
+    var inList = {}
+    if (s.matchListData && s.matchListData.matchList) {
+      for (var li = 0; li < s.matchListData.matchList.length; li++) inList[s.matchListData.matchList[li].sampleId] = true
+    }
     if (s.sessionMatches) {
       var keys = Object.keys(s.sessionMatches)
       for (var i = 0; i < keys.length; i++) {
@@ -739,10 +780,6 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
         if (!Array.isArray(matches)) break
 
         var pageNewSids = []
-        var inList = {}
-        if (s.matchListData && s.matchListData.matchList) {
-          for (var li = 0; li < s.matchListData.matchList.length; li++) inList[s.matchListData.matchList[li].sampleId] = true
-        }
         for (var i = 0; i < matches.length; i++) {
           var sid = matches[i].sampleId
           if (sid && !existingSids[sid]) {
@@ -789,8 +826,10 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
         await delay(FETCH_DELAY)
       }
 
+      bumpDataVersion(true)
       setState({ isFetching: false, fetchMsg: '', statusMsg: allNewSids.length > 0 ? 'Added ' + allNewSids.length + ' new match(es)' : 'No new matches found' })
     } catch (err) {
+      bumpDataVersion(true)
       setState({ isFetching: false, fetchMsg: '', statusMsg: 'Error: ' + friendlyError(err.message) })
     }
   }
@@ -809,20 +848,17 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
           if (count > 0) setState({ mode: 'count', desiredCount: String(count) })
         }
         setState({ showFetchOptions: false, buttonLabel: 'Resume', statusMsg: 'Previous fetch incomplete \u2014 click Resume to continue' })
-        return DB.getSession(guid).then(function (session) {
-          var c = session && session.matches ? Object.keys(session.matches).length : 0
+        return DB.countMatches(guid).then(function (c) {
           setState({ fetchStateBadge: '\u21bb ' + c + ' fetched (page ' + (fs.nextPage || 1) + ')' })
         })
       } else if (fs && fs.status === 1) {
         setState({ mode: fs.mode || 'all' })
-        return DB.getSession(guid).then(function (session) {
-          var c = session && session.matches ? Object.keys(session.matches).length : 0
+        return DB.countMatches(guid).then(function (c) {
           setState({ showFetchOptions: false, fetchComplete: true, fetchStateBadge: '\u2713 ' + c + ' matches' })
         })
       } else {
         setState({ showFetchOptions: false, fetchComplete: false, buttonLabel: null, fetchStateBadge: '' })
-        return DB.getSession(guid).then(function (session) {
-          var c = session && session.matches ? Object.keys(session.matches).length : 0
+        return DB.countMatches(guid).then(function (c) {
           if (c > 0) setState({ mode: 'all', showFetchOptions: false, fetchComplete: true, fetchStateBadge: '\u2713 ' + c + ' matches' })
         })
       }
@@ -892,182 +928,212 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     return ''
   }
 
-  function matchesFilter(m) {
-    var p = s.profileData && s.profileData[m.sampleId] || {}
+  // Build the match predicate once per filter change. Hoisting the lowercase
+  // name and the selected journey/subjourney maps out of the loop avoids
+  // allocating them again for every one of the stored matches.
+  function buildMatchFilter() {
+    readFilters()
     var f = s.filters
-    if (f.name) {
-      var n = (p.matchName || '').toLowerCase()
-      if (n.indexOf(f.name.toLowerCase()) === -1 && (p.matchNameInitials || '').toLowerCase().indexOf(f.name.toLowerCase()) === -1) return false
+    var name = f.name ? String(f.name).toLowerCase() : ''
+    var cmMin = f.cmMin
+    var cmMax = f.cmMax
+    var journeyRows = []
+    var selectedJourneys = {}
+    var selectedSubs = {}
+    var jf = f.journeys || []
+    for (var aj = 0; aj < jf.length; aj++) {
+      var rr = jf[aj]
+      if (!rr || !rr.journey) continue
+      journeyRows.push(rr)
+      selectedJourneys[rr.journey] = true
+      if (rr.subjourney) selectedSubs[rr.subjourney] = true
     }
-    if (f.cmMin != null || f.cmMax != null) {
-      var cm = m.relationship && m.relationship.sharedCentimorgans
-      if (cm == null) return false
-      if (f.cmMin != null && cm < f.cmMin) return false
-      if (f.cmMax != null && cm > f.cmMax) return false
-    }
-    var jf = f.journeys
-    if (jf && jf.length) {
-      var sm = s.sessionMatches && s.sessionMatches[m.sampleId]
-      var branches = sm && sm.journeys
-      var selectedJourneys = {}
-      var selectedSubs = {}
-      for (var aj = 0; aj < jf.length; aj++) {
-        var rr = jf[aj]
-        if (!rr) continue
-        if (rr.journey) selectedJourneys[rr.journey] = true
-        if (rr.subjourney) selectedSubs[rr.subjourney] = true
+    var hasJourneyFilter = journeyRows.length > 0
+    var journeyOnlyRequested = !!f.journeyOnly && hasJourneyFilter
+    var subOnlyRequested = !!f.subjourneyOnly && Object.keys(selectedSubs).length > 0
+    var group = f.group
+    var starredOnly = f.starredOnly
+    var side = f.side
+    var hideLimited = f.hideLimited
+    var activeRegions = s._activeRegionFilters ? s._activeRegionFilters.slice() : []
+    var checkTags = !!(group || starredOnly)
+    var hasFilters = !!(name || cmMin != null || cmMax != null || hasJourneyFilter || group || starredOnly || side || activeRegions.length || hideLimited)
+    if (!hasFilters) return null
+
+    return function (m) {
+      var p = s.profileData && s.profileData[m.sampleId] || {}
+      if (name) {
+        var n = (p.matchName || '').toLowerCase()
+        if (n.indexOf(name) === -1 && (p.matchNameInitials || '').toLowerCase().indexOf(name) === -1) return false
       }
-      var journeyOnlyRequested = !!f.journeyOnly && Object.keys(selectedJourneys).length > 0
-      var subOnlyRequested = !!f.subjourneyOnly && Object.keys(selectedSubs).length > 0
-      for (var ji = 0; ji < jf.length; ji++) {
-        var row = jf[ji]
-        if (!row || !row.journey) continue
-        var jbranch = null
-        if (branches) {
-          for (var bi = 0; bi < branches.length; bi++) {
-            if (branches[bi].id === row.journey) { jbranch = branches[bi]; break }
+      if (cmMin != null || cmMax != null) {
+        var cm = m.relationship && m.relationship.sharedCentimorgans
+        if (cm == null) return false
+        if (cmMin != null && cm < cmMin) return false
+        if (cmMax != null && cm > cmMax) return false
+      }
+      if (hasJourneyFilter) {
+        var sm = s.sessionMatches && s.sessionMatches[m.sampleId]
+        var branches = sm && sm.journeys
+        for (var ji = 0; ji < journeyRows.length; ji++) {
+          var row = journeyRows[ji]
+          var jbranch = null
+          if (branches) {
+            for (var bi = 0; bi < branches.length; bi++) {
+              if (branches[bi].id === row.journey) { jbranch = branches[bi]; break }
+            }
+          }
+          if (!jbranch) return false
+          if (row.subjourney) {
+            var comms = jbranch.communities || []
+            var subFound = false
+            for (var ci = 0; ci < comms.length; ci++) {
+              if (comms[ci].id === row.subjourney) { subFound = true; break }
+            }
+            if (!subFound) return false
           }
         }
-        if (!jbranch) return false
-        if (row.subjourney) {
-          var comms = jbranch.communities || []
-          var subFound = false
-          for (var ci = 0; ci < comms.length; ci++) {
-            if (comms[ci].id === row.subjourney) { subFound = true; break }
+        // "Only this journey" (on any row) means the match may not belong to
+        // any journey other than the selected ones, so ticking it on e.g.
+        // Puerto Rico and Dominican Republic shows matches with only those two.
+        if (journeyOnlyRequested && branches) {
+          for (var bj = 0; bj < branches.length; bj++) {
+            var bid = branches[bj].id
+            if (bid && !selectedJourneys[bid]) return false
           }
-          if (!subFound) return false
         }
-      }
-      // "Only this journey" (on any row) means the match may not belong to any
-      // journey other than the selected ones, so ticking it on e.g. Puerto Rico
-      // and Dominican Republic shows matches with only those two journeys.
-      if (journeyOnlyRequested && branches) {
-        for (var bj = 0; bj < branches.length; bj++) {
-          var bid = branches[bj].id
-          if (bid && !selectedJourneys[bid]) return false
-        }
-      }
-      // "Only this subjourney" (on any row) means the match may not belong to
-      // any subjourney other than the selected ones, so ticking it on Cibao and
-      // Santiago La Vega shows matches with only those two subjourneys.
-      if (subOnlyRequested && branches) {
-        for (var bi2 = 0; bi2 < branches.length; bi2++) {
-          var comms2 = branches[bi2].communities || []
-          for (var ci2 = 0; ci2 < comms2.length; ci2++) {
-            var cid = comms2[ci2].id
-            if (cid && !selectedSubs[cid]) return false
+        // Same idea for subjourneys.
+        if (subOnlyRequested && branches) {
+          for (var bi2 = 0; bi2 < branches.length; bi2++) {
+            var comms2 = branches[bi2].communities || []
+            for (var ci2 = 0; ci2 < comms2.length; ci2++) {
+              var cid = comms2[ci2].id
+              if (cid && !selectedSubs[cid]) return false
+            }
           }
         }
       }
-    }
-    if (f.group || f.starredOnly) {
-      var sm = s.sessionMatches && s.sessionMatches[m.sampleId]
-      var tags = sm && sm.tags
-      if (f.group && !(tags && tags[f.group] !== undefined)) return false
-      if (f.starredOnly && !(tags && tags['2'] !== undefined)) return false
-    }
-    if (f.side && matchSide(m) !== f.side) return false
-    var activeRegions = s._activeRegionFilters
-    if (activeRegions && activeRegions.length) {
-      var sm = s.sessionMatches && s.sessionMatches[m.sampleId]
-      var regs = getFilterRegions(sm)
-      for (var fi = 0; fi < activeRegions.length; fi++) {
-        var rf = activeRegions[fi]
-        if (!rf.region) continue
-        // A max of 0 means "at most 0%", i.e. "must NOT have this region":
-        // keep matches where the region is absent or contributes 0%. This is
-        // still an ordinary AND condition, so it combines with every other
-        // filter and with other region rows.
-        if (rf.pctMax != null && rf.pctMax === 0) {
-          var hasRegion = false
+      if (checkTags) {
+        var tsm = s.sessionMatches && s.sessionMatches[m.sampleId]
+        var tags = tsm && tsm.tags
+        if (group && !(tags && tags[group] !== undefined)) return false
+        if (starredOnly && !(tags && tags['2'] !== undefined)) return false
+      }
+      if (side && matchSide(m) !== side) return false
+      if (activeRegions.length) {
+        var rsm = s.sessionMatches && s.sessionMatches[m.sampleId]
+        var regs = getFilterRegions(rsm)
+        for (var fi = 0; fi < activeRegions.length; fi++) {
+          var rf = activeRegions[fi]
+          if (!rf.region) continue
+          // A max of 0 means "at most 0%", i.e. "must NOT have this region":
+          // keep matches where the region is absent or contributes 0%. This is
+          // still an ordinary AND condition, so it combines with every other
+          // filter and with other region rows.
+          if (rf.pctMax != null && rf.pctMax === 0) {
+            var hasRegion = false
+            if (rf.region.indexOf('__macro__') === 0) {
+              var exMacroKey = rf.region.slice(9)
+              if (regs) {
+                for (var exRi = 0; exRi < regs.length; exRi++) {
+                  if ((regs[exRi].macroRegionKey || '') === exMacroKey && (regs[exRi].percentage || 0) > 0) { hasRegion = true; break }
+                }
+              }
+            } else if (regs) {
+              for (var exRi2 = 0; exRi2 < regs.length; exRi2++) {
+                if ((regs[exRi2].displayName || regs[exRi2].key || '') === rf.region && (regs[exRi2].percentage || 0) > 0) { hasRegion = true; break }
+              }
+            }
+            if (hasRegion) return false
+            continue
+          }
+          // Existing include logic (unchanged) applies to every other range.
+          var ok = false
           if (rf.region.indexOf('__macro__') === 0) {
-            var exMacroKey = rf.region.slice(9)
+            var mkey = rf.region.slice(9)
+            var totalPct = 0
             if (regs) {
-              for (var exRi = 0; exRi < regs.length; exRi++) {
-                if ((regs[exRi].macroRegionKey || '') === exMacroKey && (regs[exRi].percentage || 0) > 0) { hasRegion = true; break }
+              for (var ri = 0; ri < regs.length; ri++) {
+                if ((regs[ri].macroRegionKey || '') === mkey) totalPct += regs[ri].percentage || 0
               }
             }
-          } else if (regs) {
-            for (var exRi2 = 0; exRi2 < regs.length; exRi2++) {
-              if ((regs[exRi2].displayName || regs[exRi2].key || '') === rf.region && (regs[exRi2].percentage || 0) > 0) { hasRegion = true; break }
+            if (totalPct > 0) {
+              ok = true
+              if (rf.pctMin != null && totalPct < rf.pctMin) ok = false
+              if (rf.pctMax != null && totalPct > rf.pctMax) ok = false
             }
-          }
-          if (hasRegion) return false
-          continue
-        }
-        // Existing include logic (unchanged) applies to every other range.
-        var ok = false
-        if (rf.region.indexOf('__macro__') === 0) {
-          var mkey = rf.region.slice(9)
-          var totalPct = 0
-          if (regs) {
-            for (var ri = 0; ri < regs.length; ri++) {
-              if ((regs[ri].macroRegionKey || '') === mkey) totalPct += regs[ri].percentage || 0
-            }
-          }
-          if (totalPct > 0) {
-            ok = true
-            if (rf.pctMin != null && totalPct < rf.pctMin) ok = false
-            if (rf.pctMax != null && totalPct > rf.pctMax) ok = false
-          }
-        } else {
-          if (regs) {
-            for (var ri2 = 0; ri2 < regs.length; ri2++) {
-              if ((regs[ri2].displayName || regs[ri2].key || '') === rf.region) {
-                ok = true
-                var pct = regs[ri2].percentage
-                if (rf.pctMin != null && (pct == null || pct < rf.pctMin)) ok = false
-                if (rf.pctMax != null && (pct == null || pct > rf.pctMax)) ok = false
-                if (ok) break
+          } else {
+            if (regs) {
+              for (var ri2 = 0; ri2 < regs.length; ri2++) {
+                if ((regs[ri2].displayName || regs[ri2].key || '') === rf.region) {
+                  ok = true
+                  var pct = regs[ri2].percentage
+                  if (rf.pctMin != null && (pct == null || pct < rf.pctMin)) ok = false
+                  if (rf.pctMax != null && (pct == null || pct > rf.pctMax)) ok = false
+                  if (ok) break
+                }
               }
             }
           }
+          if (!ok) return false
         }
-        if (!ok) return false
       }
+      if (hideLimited) {
+        var limSm = s.sessionMatches && s.sessionMatches[m.sampleId]
+        if (regionsAreLimited(limSm ? getFilterRegions(limSm) : null)) return false
+      }
+      return true
     }
-    if (f.hideLimited) {
-      var limSm = s.sessionMatches && s.sessionMatches[m.sampleId]
-      if (regionsAreLimited(limSm ? getFilterRegions(limSm) : null)) return false
-    }
-    return true
   }
 
   var _cachedRegionOpts = null
-  var _cachedRegionOptsKey = ''
-  var _cachedRegionOptsSm = null
+  var _regionOptState = null
+  var _regionOptsDirty = true
   // True while one of the filter dropdowns has focus. The native select popup is
   // open during this time, so we keep the option lists stable until it closes:
   // rewriting <option> children underneath an open menu can close/replace it.
   var _filterSelectFocused = false
 
-  // Options are cached because building them walks every stored match. Key the
-  // cache on the data version, the viewed version, and the match object so it
-  // refreshes itself when matches are fetched or the version changes. (It used
-  // to refresh in the select's focus handler, but rebuilding the options while
-  // the native dropdown was opening closed it again, so a search looked empty.)
+  // Option lists are built from a small in-memory map of names, not by
+  // rescanning every stored match. The map is built once per profile/version,
+  // then updated as each fetch chunk arrives so the dropdowns stay live.
   function regionOptionsKey() {
-    return _dataVersion + '|' + (s.regionsVersion || s.ethnicityVersion || '')
+    return (s.selectedGuid || '') + '|' + _dataVersion + '|' + (s.regionsVersion || s.ethnicityVersion || '')
+  }
+
+  function addRegionsToGroups(macroGroups, regs) {
+    if (!regs) return false
+    var added = false
+    for (var ri = 0; ri < regs.length; ri++) {
+      var name = regs[ri].displayName || regs[ri].key
+      var mkey = regs[ri].macroRegionKey || 'other'
+      if (!name) continue
+      if (!macroGroups[mkey]) macroGroups[mkey] = {}
+      if (!macroGroups[mkey][name]) {
+        macroGroups[mkey][name] = true
+        added = true
+      }
+    }
+    return added
+  }
+
+  function ensureRegionOptState() {
+    var key = regionOptionsKey()
+    if (!_regionOptState || _regionOptState.key !== key) {
+      var macroGroups = {}
+      if (s.sessionMatches) {
+        var sids = Object.keys(s.sessionMatches)
+        for (var i = 0; i < sids.length; i++) addRegionsToGroups(macroGroups, getFilterRegions(s.sessionMatches[sids[i]]))
+      }
+      _regionOptState = { key: key, macroGroups: macroGroups }
+      _regionOptsDirty = true
+    }
+    return _regionOptState
   }
 
   function buildRegionOptions() {
     var opts = [{ value: '', label: 'All' }]
-    if (!s.sessionMatches) return opts
-    var macroGroups = {}
-    var sids = Object.keys(s.sessionMatches)
-    for (var i = 0; i < sids.length; i++) {
-      var sm = s.sessionMatches[sids[i]]
-      var regs = getFilterRegions(sm)
-      if (regs) {
-        for (var ri = 0; ri < regs.length; ri++) {
-          var name = regs[ri].displayName || regs[ri].key
-          var mkey = regs[ri].macroRegionKey || 'other'
-          if (!name) continue
-          if (!macroGroups[mkey]) macroGroups[mkey] = {}
-          macroGroups[mkey][name] = true
-        }
-      }
-    }
+    var macroGroups = _regionOptState ? _regionOptState.macroGroups : {}
     var macroKeys = Object.keys(macroGroups).sort()
     for (var mi = 0; mi < macroKeys.length; mi++) {
       var mkey = macroKeys[mi]
@@ -1079,126 +1145,188 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   }
 
   function getRegionOptions() {
-    var key = regionOptionsKey()
-    var stale = !_cachedRegionOpts || _cachedRegionOptsKey !== key || _cachedRegionOptsSm !== s.sessionMatches
-    // Keep an already-built list stable while the user has a filter dropdown
-    // open; the next render after it blurs picks up any newly fetched data.
+    var state = ensureRegionOptState()
+    var stale = !_cachedRegionOpts || _regionOptsDirty
     if (stale && (!_cachedRegionOpts || !_filterSelectFocused)) {
       _cachedRegionOpts = buildRegionOptions()
-      _cachedRegionOptsKey = key
-      _cachedRegionOptsSm = s.sessionMatches
+      _regionOptsDirty = false
     }
-    return _cachedRegionOpts
+    return _cachedRegionOpts || buildRegionOptions()
   }
 
   var _cachedJourneyOpts = null
-  var _cachedJourneyOptsKey = ''
-  var _cachedJourneyOptsSm = null
+  var _journeyOptState = null
+  var _journeyOptsDirty = true
 
-  function buildJourneyOptions() {
-    var opts = [{ value: '', label: 'All' }]
-    if (!s.sessionMatches) return opts
-    var known = {}
-    var sids = Object.keys(s.sessionMatches)
-    for (var i = 0; i < sids.length; i++) {
-      var branches = s.sessionMatches[sids[i]] && s.sessionMatches[sids[i]].journeys
-      if (branches) {
-        for (var bi = 0; bi < branches.length; bi++) {
-          var id = branches[bi].id
-          if (id && !known[id]) {
-            known[id] = true
-            opts.push({ value: id, label: branches[bi].displayName || id })
-          }
+  function journeyOptionsKey() {
+    return (s.selectedGuid || '') + '|' + _dataVersion + '|' + (s.sessionMatches ? '1' : '0')
+  }
+
+  function addJourneysToKnown(known, branches) {
+    if (!branches) return false
+    var added = false
+    for (var bi = 0; bi < branches.length; bi++) {
+      var id = branches[bi] && branches[bi].id
+      if (!id || known[id]) continue
+      known[id] = branches[bi].displayName || id
+      added = true
+    }
+    return added
+  }
+
+  function ensureJourneyOptState() {
+    var key = journeyOptionsKey()
+    if (!_journeyOptState || _journeyOptState.key !== key) {
+      var known = {}
+      if (s.sessionMatches) {
+        var sids = Object.keys(s.sessionMatches)
+        for (var i = 0; i < sids.length; i++) {
+          addJourneysToKnown(known, s.sessionMatches[sids[i]] && s.sessionMatches[sids[i]].journeys)
         }
       }
+      _journeyOptState = { key: key, known: known }
+      _journeyOptsDirty = true
     }
-    if (opts.length > 1) {
-      var all = opts.shift()
-      opts.sort(function (a, b) { return a.label.localeCompare(b.label) })
-      opts.unshift(all)
-    }
+    return _journeyOptState
+  }
+
+  function buildJourneyOptions() {
+    var known = _journeyOptState ? _journeyOptState.known : {}
+    var ids = Object.keys(known)
+    var items = []
+    for (var i = 0; i < ids.length; i++) items.push({ value: ids[i], label: known[ids[i]] })
+    items.sort(function (a, b) { return a.label.localeCompare(b.label) })
+    var opts = [{ value: '', label: 'All' }]
+    for (var j = 0; j < items.length; j++) opts.push(items[j])
     return opts
   }
 
   function getJourneyOptions() {
-    var key = _dataVersion + '|' + (s.sessionMatches ? '1' : '0')
-    var stale = !_cachedJourneyOpts || _cachedJourneyOptsKey !== key || _cachedJourneyOptsSm !== s.sessionMatches
+    var state = ensureJourneyOptState()
+    var stale = !_cachedJourneyOpts || _journeyOptsDirty
     if (stale && (!_cachedJourneyOpts || !_filterSelectFocused)) {
       _cachedJourneyOpts = buildJourneyOptions()
-      _cachedJourneyOptsKey = key
-      _cachedJourneyOptsSm = s.sessionMatches
+      _journeyOptsDirty = false
     }
-    return _cachedJourneyOpts
+    return _cachedJourneyOpts || buildJourneyOptions()
   }
 
   function refreshJourneyOptions() {
     _cachedJourneyOpts = null
-    _cachedJourneyOptsSm = null
+    _journeyOptsDirty = true
   }
 
   var _cachedSubjourneyOpts = {}
-  var _cachedSubjourneyKey = ''
-  var _cachedSubjourneyStale = false
+  var _subjourneyOptState = null
+  var _subjourneyOptsDirty = {}
 
-  // Subjourneys of the given journey that appear among the loaded matches.
-  // Matches store journeys as a tree (branches -> communities), so we collect
-  // the communities of the branch with the given journey ID. Values are IDs so
-  // duplicate name displays can't conflate two different subjourneys.
-  function buildSubjourneyOptions(journeyId) {
-    var opts = [{ value: '', label: 'All' }]
-    if (!journeyId || !s.sessionMatches) return opts
-    var known = {}
-    var sids = Object.keys(s.sessionMatches)
-    for (var i = 0; i < sids.length; i++) {
-      var branches = s.sessionMatches[sids[i]] && s.sessionMatches[sids[i]].journeys
-      if (!branches) continue
-      for (var bi = 0; bi < branches.length; bi++) {
-        if (branches[bi].id !== journeyId) continue
-        var comms = branches[bi].communities
-        if (!comms) continue
-        for (var ci = 0; ci < comms.length; ci++) {
-          var id = comms[ci].id
-          if (id && !known[id]) {
-            known[id] = true
-            opts.push({ value: id, label: comms[ci].displayName || id })
-          }
-        }
-      }
-    }
-    if (opts.length > 1) {
-      var all = opts.shift()
-      opts.sort(function (a, b) { return a.label.localeCompare(b.label) })
-      opts.unshift(all)
-    }
-    return opts
+  function subjourneyOptionsKey() {
+    return (s.selectedGuid || '') + '|' + _dataVersion + '|' + (s.sessionMatches ? '1' : '0')
   }
 
-  // Drop the per-journey subjourney cache when the underlying match data or
-  // profile changes, so freshly fetched communities show up. While a filter
-  // dropdown is focused, just mark it stale so the open menu doesn't change.
-  function ensureSubjourneyCache() {
-    var key = _dataVersion + '|' + (s.sessionMatches ? '1' : '0')
-    if (_cachedSubjourneyKey !== key) {
-      _cachedSubjourneyKey = key
-      _cachedSubjourneyStale = true
+  // Matches store journeys as a tree (branches -> communities). Collect each
+  // branch's communities once, then reuse that small map to build per-journey
+  // dropdowns without rescanning every match.
+  function addSubjourneysToState(byJourney, branches) {
+    if (!branches) return []
+    var changed = []
+    for (var bi = 0; bi < branches.length; bi++) {
+      var branch = branches[bi]
+      if (!branch || !branch.id) continue
+      var known = byJourney[branch.id]
+      if (!known) known = byJourney[branch.id] = {}
+      var comms = branch.communities
+      if (!comms) continue
+      var added = false
+      for (var ci = 0; ci < comms.length; ci++) {
+        var id = comms[ci] && comms[ci].id
+        if (!id || known[id]) continue
+        known[id] = comms[ci].displayName || id
+        added = true
+      }
+      if (added) changed.push(branch.id)
     }
-    if (_cachedSubjourneyStale && !_filterSelectFocused) {
+    return changed
+  }
+
+  function ensureSubjourneyOptState() {
+    var key = subjourneyOptionsKey()
+    if (!_subjourneyOptState || _subjourneyOptState.key !== key) {
+      var byJourney = {}
+      if (s.sessionMatches) {
+        var sids = Object.keys(s.sessionMatches)
+        for (var i = 0; i < sids.length; i++) {
+          addSubjourneysToState(byJourney, s.sessionMatches[sids[i]] && s.sessionMatches[sids[i]].journeys)
+        }
+      }
+      _subjourneyOptState = { key: key, byJourney: byJourney }
       _cachedSubjourneyOpts = {}
-      _cachedSubjourneyStale = false
+      _subjourneyOptsDirty = {}
     }
+    return _subjourneyOptState
+  }
+
+  function buildSubjourneyOptions(journeyId) {
+    var opts = [{ value: '', label: 'All' }]
+    if (!journeyId) return opts
+    var known = (_subjourneyOptState && _subjourneyOptState.byJourney[journeyId]) || {}
+    var ids = Object.keys(known)
+    var items = []
+    for (var i = 0; i < ids.length; i++) items.push({ value: ids[i], label: known[ids[i]] })
+    items.sort(function (a, b) { return a.label.localeCompare(b.label) })
+    for (var j = 0; j < items.length; j++) opts.push(items[j])
+    return opts
   }
 
   function getSubjourneyOptions(journeyId) {
     if (!journeyId) return [{ value: '', label: 'All' }]
-    ensureSubjourneyCache()
-    if (!_cachedSubjourneyOpts[journeyId]) _cachedSubjourneyOpts[journeyId] = buildSubjourneyOptions(journeyId)
-    return _cachedSubjourneyOpts[journeyId]
+    ensureSubjourneyOptState()
+    var cached = _cachedSubjourneyOpts[journeyId]
+    var stale = !cached || _subjourneyOptsDirty[journeyId]
+    if (stale && (!cached || !_filterSelectFocused)) {
+      _cachedSubjourneyOpts[journeyId] = buildSubjourneyOptions(journeyId)
+      _subjourneyOptsDirty[journeyId] = false
+    }
+    return _cachedSubjourneyOpts[journeyId] || buildSubjourneyOptions(journeyId)
   }
 
   function refreshSubjourneyOptions(journeyId) {
     if (!journeyId) return
-    ensureSubjourneyCache()
-    _cachedSubjourneyOpts[journeyId] = buildSubjourneyOptions(journeyId)
+    ensureSubjourneyOptState()
+    _cachedSubjourneyOpts[journeyId] = null
+    _subjourneyOptsDirty[journeyId] = true
+  }
+
+  // Add option names from newly stored matches. Called as fetch chunks land, so
+  // the dropdowns update live without ever rescanning the whole collection.
+  function addOptionsFromSids(sids) {
+    if (!sids || !sids.length) return
+    var regionKey = regionOptionsKey()
+    if (_regionOptState && _regionOptState.key === regionKey) {
+      var regionsAdded = false
+      for (var i = 0; i < sids.length; i++) {
+        var sm = s.sessionMatches && s.sessionMatches[sids[i]]
+        if (addRegionsToGroups(_regionOptState.macroGroups, getFilterRegions(sm))) regionsAdded = true
+      }
+      if (regionsAdded) _regionOptsDirty = true
+    }
+    var journeyKey = journeyOptionsKey()
+    if (_journeyOptState && _journeyOptState.key === journeyKey) {
+      var journeysAdded = false
+      for (var j = 0; j < sids.length; j++) {
+        var jm = s.sessionMatches && s.sessionMatches[sids[j]]
+        if (addJourneysToKnown(_journeyOptState.known, jm && jm.journeys)) journeysAdded = true
+      }
+      if (journeysAdded) _journeyOptsDirty = true
+    }
+    var subKey = subjourneyOptionsKey()
+    if (_subjourneyOptState && _subjourneyOptState.key === subKey) {
+      for (var k = 0; k < sids.length; k++) {
+        var km = s.sessionMatches && s.sessionMatches[sids[k]]
+        var changed = addSubjourneysToState(_subjourneyOptState.byJourney, km && km.journeys)
+        for (var c = 0; c < changed.length; c++) _subjourneyOptsDirty[changed[c]] = true
+      }
+    }
   }
 
   // True when the given journey has any subjourneys in the loaded matches
@@ -1319,13 +1447,33 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   }
 
   function applyFilterChange() {
+    cancelNameFilterInput()
     readFilters()
     s.currentPage = 1
   }
 
-  // Reset every list filter. Used by the Clear filters link, the map's Reset
-  // view button, and when entering the map so it starts from the full profile.
-  function clearFilters() {
+  var _nameFilterTimer = null
+
+  // Name and numeric filters walk every stored match. Debounce them so typing
+  // stays responsive at 200k+ matches instead of re-filtering on each keystroke.
+  function scheduleFilterChange() {
+    if (_nameFilterTimer) clearTimeout(_nameFilterTimer)
+    _nameFilterTimer = setTimeout(function () {
+      _nameFilterTimer = null
+      applyFilterChange()
+      m.redraw()
+    }, 150)
+  }
+
+  function onNameFilterInput() {
+    scheduleFilterChange()
+  }
+
+  function cancelNameFilterInput() {
+    if (_nameFilterTimer) { clearTimeout(_nameFilterTimer); _nameFilterTimer = null }
+  }
+
+  function resetFilterInputs() {
     var el
     el = document.getElementById('filterName'); if (el) el.value = ''
     el = document.getElementById('filterCmMin'); if (el) el.value = ''
@@ -1334,6 +1482,13 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     el = document.getElementById('filterStarred'); if (el) el.checked = false
     el = document.getElementById('filterHideLimited'); if (el) el.checked = false
     el = document.getElementById('filterSide'); if (el) el.value = ''
+  }
+
+  // Reset every list filter. Used by the Clear filters link, the map's Reset
+  // view button, and when entering the map so it starts from the full profile.
+  function clearFilters() {
+    cancelNameFilterInput()
+    resetFilterInputs()
     _cachedJourneyOpts = null
     _cachedSubjourneyOpts = {}
     readFilters()
@@ -1648,12 +1803,12 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
         ]),
         m('#filterBody', { style: { display: s.showFilterBody ? '' : 'none' } }, [
           m('.filter-row', [
-            m('label.filter-group', ['Name ',         m('input#filterName.filter-input', { type: 'text', placeholder: 'Filter by name', oninput: function () { applyFilterChange(); m.redraw() } })]),
+            m('label.filter-group', ['Name ',         m('input#filterName.filter-input', { type: 'text', placeholder: 'Filter by name', oninput: onNameFilterInput })]),
             m('label.filter-group', [
               'cM ',
-              m('input#filterCmMin.filter-input.filter-cm', { type: 'number', placeholder: 'min of 6', min: 6, oninput: function () { applyFilterChange(); m.redraw() }, onblur: function () { var v = parseFloat(this.value); if (this.value && !isNaN(v)) { var clamped = Math.max(6, Math.min(3490, v)); this.value = clamped; applyFilterChange(); m.redraw() } } }),
+              m('input#filterCmMin.filter-input.filter-cm', { type: 'number', placeholder: 'min of 6', min: 6, oninput: scheduleFilterChange, onblur: function () { var v = parseFloat(this.value); if (this.value && !isNaN(v)) { var clamped = Math.max(6, Math.min(3490, v)); this.value = clamped; applyFilterChange(); m.redraw() } } }),
               m('span.filter-sep', '\u2013'),
-              m('input#filterCmMax.filter-input.filter-cm', { type: 'number', placeholder: 'max of 3490', max: 3490, oninput: function () { applyFilterChange(); m.redraw() }, onblur: function () { var v = parseFloat(this.value); if (this.value && !isNaN(v)) { var clamped = Math.max(6, Math.min(3490, v)); this.value = clamped; applyFilterChange(); m.redraw() } } })
+              m('input#filterCmMax.filter-input.filter-cm', { type: 'number', placeholder: 'max of 3490', max: 3490, oninput: scheduleFilterChange, onblur: function () { var v = parseFloat(this.value); if (this.value && !isNaN(v)) { var clamped = Math.max(6, Math.min(3490, v)); this.value = clamped; applyFilterChange(); m.redraw() } } })
             ]),
             m('span.filter-group', [
               'Side ',
@@ -1824,8 +1979,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
             s.filters.regions[idx] = s.filters.regions[idx] || { region: '', pctMin: null, pctMax: null }
             var v = parseFloat(e.target.value)
             s.filters.regions[idx].pctMin = isNaN(v) ? null : v
-            applyFilterChange()
-            m.redraw()
+            scheduleFilterChange()
           },
           onblur: function () {
             var v = parseFloat(this.value)
@@ -1841,8 +1995,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
             s.filters.regions[idx] = s.filters.regions[idx] || { region: '', pctMin: null, pctMax: null }
             var v = parseFloat(e.target.value)
             s.filters.regions[idx].pctMax = isNaN(v) ? null : v
-            applyFilterChange()
-            m.redraw()
+            scheduleFilterChange()
           },
           onblur: function () {
             var v = parseFloat(this.value)
@@ -1865,6 +2018,21 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   function sortMatches(a, b) {
     if (s.sortBy === 'cm') return (b.relationship && b.relationship.sharedCentimorgans || 0) - (a.relationship && a.relationship.sharedCentimorgans || 0)
     return (b.createdDate || 0) - (a.createdDate || 0)
+  }
+
+  // Merge two already-sorted arrays. Used while a fetch appends matches: the
+  // new page is sorted on its own and merged in, instead of re-sorting the
+  // entire 200k+ list on every page.
+  function mergeSorted(a, b, cmp) {
+    var out = new Array(a.length + b.length)
+    var i = 0, j = 0, k = 0
+    while (i < a.length && j < b.length) {
+      if (cmp(a[i], b[j]) <= 0) out[k++] = a[i++]
+      else out[k++] = b[j++]
+    }
+    while (i < a.length) out[k++] = a[i++]
+    while (j < b.length) out[k++] = b[j++]
+    return out
   }
 
   // Apply a journey/subjourney filter and return to the card list. Filter
@@ -1910,7 +2078,10 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   var MatchList = {
     view: function () {
       var list = s.matchListData && s.matchListData.matchList
-      if (!list) return m('#matchListResult')
+      if (!list) {
+        if (s.profileLoading) return m('#matchListResult', m('.spinner', [m('.spinner-ring'), m('.spinner-text', 'Loading matches\u2026')]))
+        return m('#matchListResult')
+      }
       var v = String(s.regionsVersion || s.ethnicityVersion)
       // Nothing to show when the selected version has no data. While fetching
       // we always show the list so cards stream in as the active version is
@@ -1918,21 +2089,46 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
       if (!s.isFetching && s.sessionMatches && !hasVersionData(s.sessionMatches, v)) return m('#matchListResult')
       if (s.canEdit === null) return m('.spinner', [m('.spinner-ring'), m('.spinner-text', 'Loading...')])
       var key = computeFilterKey(list)
-      if (key !== _filterCache.key || list !== _filterCache.list) {
-        _filterCache.key = key
-        _filterCache.list = list
+      // Sorting is independent of the filters. Keep it in its own cache so
+      // typing a name/cM filter only re-filters the already-sorted list
+      // instead of re-sorting all 200k+ matches on every keystroke.
+      var sortBaseKey = s.sortBy + '|v' + _dataVersion + '|' + (s.regionsVersion || s.ethnicityVersion || '') + '|' + (s.sessionMatches ? '1' : '0') + '|f' + (s.isFetching ? '1' : '0')
+      var sortKey = sortBaseKey + '|' + (list ? list.length : 0)
+      // During a fetch new matches are appended to the same list. Sort just
+      // the new page and merge it into the existing sorted list so sorting
+      // stays accurate without re-sorting everything for each page.
+      var canMerge = _sortCache.baseKey === sortBaseKey && list === _sortCache.list &&
+        list && list.length > _sortCache.length && _sortCache.sorted.length === _sortCache.length
+      if (canMerge) {
+        var added = list.slice(_sortCache.length)
+        added.sort(sortMatches)
+        _sortCache.sorted = mergeSorted(_sortCache.sorted, added, sortMatches)
+        _sortCache.length = list.length
+        _sortCache.key = sortKey
+      } else if (sortKey !== _sortCache.key || list !== _sortCache.list) {
+        _sortCache.key = sortKey
+        _sortCache.baseKey = sortBaseKey
+        _sortCache.list = list
+        _sortCache.length = list ? list.length : 0
         // Scope the list to matches that actually have the selected version's
-        // region data, so switching versions hides other-version matches.
-        var base = (!s.isFetching && s.sessionMatches)
+        // region data, so switching versions hides other-version matches. When
+        // every match has that version's data (the common case) skip the pass.
+        var needVersionFilter = !s.isFetching && s.sessionMatches && countMatchesForVersion(v) !== list.length
+        var base = needVersionFilter
           ? list.filter(function (match) { return matchHasVersionData(match, v) })
           : list.slice()
-        _filterCache.sorted = base.sort(sortMatches)
-        _filterCache.filtered = _filterCache.sorted.filter(matchesFilter)
+        _sortCache.sorted = base.sort(sortMatches)
+      }
+      if (key !== _filterCache.key || _sortCache.sorted !== _filterCache.sorted) {
+        _filterCache.key = key
+        _filterCache.sorted = _sortCache.sorted
+        var filterFn = buildMatchFilter()
+        _filterCache.filtered = filterFn ? _sortCache.sorted.filter(filterFn) : _sortCache.sorted
       }
       var filtered = _filterCache.filtered
       var start = (s.currentPage - 1) * s.pageSize
       var end = Math.min(start + s.pageSize, filtered.length)
-      var total = _filterCache.sorted.length
+      var total = _sortCache.sorted.length
       var shown = filtered.length
       var page = filtered.slice(start, end)
       var totalPages = Math.max(1, Math.ceil(filtered.length / s.pageSize))
@@ -2114,6 +2310,8 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
   }
 
   async function onKitSelect(guid) {
+    cancelNameFilterInput()
+    if (_dataChangeTimer) { clearTimeout(_dataChangeTimer); _dataChangeTimer = null }
     s.selectedGuid = guid
     s.matchListData = null
     s.sessionMatches = null
@@ -2127,6 +2325,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     s.mapSelection = null
     s.currentPage = 1
     s.filters = { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjourney: '' }], journeyOnly: false, subjourneyOnly: false, regions: [{ region: '', pctMin: null, pctMax: null }], group: '', starredOnly: false, hideLimited: false, side: '' }
+    resetFilterInputs()
     s.buttonLabel = null
     s.fetchComplete = false
     s.canEdit = null
@@ -2136,13 +2335,33 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     s.profileLoading = !!guid
     _cachedRegionOpts = null
     _cachedJourneyOpts = null
+    _cachedSubjourneyOpts = {}
+    _regionOptState = null
+    _journeyOptState = null
+    _subjourneyOptState = null
+    _regionOptsDirty = true
+    _journeyOptsDirty = true
+    _subjourneyOptsDirty = {}
     _filterSelectFocused = false
+    _matchIndexCache = { list: null, length: -1, map: null }
+    _sortCache = { key: '', baseKey: '', list: null, length: 0, sorted: [] }
+    _filterCache = { key: '', sorted: null, filtered: [] }
+    _matchSummaryCache = { sm: undefined, key: '', counts: {}, objectVersions: {}, hasAny: false }
     s.journeySearch = ''
     s.subjourneySearch = ''
     _cachedSubjourneyOpts = {}
     m.redraw()
     if (guid) {
-      var session = await DB.getSession(guid)
+      var session
+      try {
+        session = await DB.getSession(guid)
+      } catch (err) {
+        console.log('[MatchFetch] profile load error:', err)
+        s.profileLoading = false
+        s.statusMsg = 'Could not load this profile: ' + friendlyError(err && err.message || String(err))
+        m.redraw()
+        return
+      }
       if (typeof DB !== 'undefined') DB.setProfileName(guid, currentTestName())
       // Load stored matches for ANY version so the Version dropdown stays
       // available, but only mark the profile as fetched for the active build
@@ -2154,29 +2373,24 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
         s.sessionMatches = session.matches
         var matchList = []
         var sampleIds = Object.keys(session.matches)
+        s.batchCommunitiesData = {}
+        s.batchEthnicityData = {}
+        s.profileData = {}
         for (var si = 0; si < sampleIds.length; si++) {
-          var m2 = session.matches[sampleIds[si]]
-          matchList.push({ sampleId: sampleIds[si], relationship: m2.relationship || {}, createdDate: m2.createdDate || null, matchClusterCode: m2.matchClusterCode || null })
+          var sid = sampleIds[si]
+          var m2 = session.matches[sid]
+          if (!m2) continue
+          matchList.push({ sampleId: sid, relationship: m2.relationship || {}, createdDate: m2.createdDate || null, matchClusterCode: m2.matchClusterCode || null })
+          s.profileData[sid] = { matchName: m2.matchName, matchNameInitials: m2.matchNameInitials, displayGender: m2.displayGender, photoUrl: m2.photoUrl }
+          if (m2.journeys && m2.journeys.length > 0) {
+            s.batchCommunitiesData[sid] = { branches: m2.journeys }
+            resolveJourneyNames(s.batchCommunitiesData[sid].branches)
+          }
+          var curR2 = getCurrentRegions(m2)
+          if (curR2 && curR2.length > 0) s.batchEthnicityData[sid] = { regions: curR2 }
         }
         if (matchList.length > 0) {
           s.matchListData = { matchList: matchList }
-          s.batchCommunitiesData = {}
-          s.batchEthnicityData = {}
-          s.profileData = {}
-          for (var si = 0; si < sampleIds.length; si++) {
-            var m2 = session.matches[sampleIds[si]]
-            if (m2.journeys && m2.journeys.length > 0) {
-              s.batchCommunitiesData[sampleIds[si]] = { branches: m2.journeys }
-              resolveJourneyNames(s.batchCommunitiesData[sampleIds[si]].branches)
-              if (s.sessionMatches && s.sessionMatches[sampleIds[si]]) s.sessionMatches[sampleIds[si]].journeys = s.batchCommunitiesData[sampleIds[si]].branches
-            }
-            var curR2 = getCurrentRegions(m2)
-            if (curR2 && curR2.length > 0) s.batchEthnicityData[sampleIds[si]] = { regions: curR2 }
-          }
-          for (var si = 0; si < sampleIds.length; si++) {
-            var m2 = session.matches[sampleIds[si]]
-            s.profileData[sampleIds[si]] = { matchName: m2.matchName, matchNameInitials: m2.matchNameInitials, displayGender: m2.displayGender, photoUrl: m2.photoUrl }
-          }
           setState({ sessionMatches: s.sessionMatches, matchListData: s.matchListData, batchCommunitiesData: s.batchCommunitiesData, batchEthnicityData: s.batchEthnicityData, profileData: s.profileData })
         }
       }

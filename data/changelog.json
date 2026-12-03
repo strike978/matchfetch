@@ -4,7 +4,7 @@
       "version": "2.4.8",
       "date": "December 3, 2026",
       "changes": [
-        "Profiles with very large match lists (200,000+) now load and filter much faster. Matches are stored separately, so opening a profile, opening a match, or starring a match no longer reads and rewrites the entire profile."
+        "Profiles with very large match lists now load and filter much faster. Matches are stored separately, so opening a profile, opening a match, or starring a match no longer reads and rewrites the entire profile."
       ]
     },
     {

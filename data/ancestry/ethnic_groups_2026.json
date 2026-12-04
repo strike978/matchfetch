@@ -1,0 +1,23 @@
+{
+  "version": "2026",
+  "minTotalPercent": 100,
+  "categories": {
+    "sephardic": {
+      "label": "Sephardic Jewish",
+      "keys": [
+        "06350", "06351"
+      ]
+    }
+  },
+  "rules": [
+    {
+      "id": "sephardic_jewish",
+      "label": "Sephardic Jewish",
+      "description": "90%+ Sephardic Jewish and no other ancestry",
+      "must": [
+        { "category": "sephardic", "min": 90 }
+      ],
+      "only": ["sephardic"]
+    }
+  ]
+}

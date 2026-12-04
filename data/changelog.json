@@ -1,6 +1,13 @@
 {
   "entries": [
     {
+      "version": "2.5.0",
+      "date": "December 3, 2026",
+      "changes": [
+        "Added an Ethnic Groups view to the Ancestry match list. See which matches fit a group, such as Sephardic Jewish, and add, edit, or remove groups for 2025 or 2026."
+      ]
+    },
+    {
       "version": "2.4.8",
       "date": "December 3, 2026",
       "changes": [

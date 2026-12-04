@@ -189,6 +189,52 @@ select:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,.15)
     .mf-map-side { width: auto; }
     .mf-map-legend { max-height: 160px; }
 }
+.ethnic-groups { display: flex; flex-direction: column; gap: 14px; margin-top: 4px; }
+.ethnic-groups-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ethnic-groups-sub { font-size: 12px; color: #94a3b8; }
+.ethnic-groups-version { width: auto; height: 30px; margin-top: 0; padding: 4px 28px 4px 8px; background: #0f1724 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath fill='%2364748b' d='M1.41.59 6 5.17 10.59.59 12 2l-6 6-6-6z'/%3E%3C/svg%3E") no-repeat right 8px center; background-size: 10px; color: #f1f5f9; border: 1px solid #253044; border-radius: 8px; font-family: inherit; font-size: 12px; font-weight: 600; outline: none; cursor: pointer; appearance: none; -webkit-appearance: none; }
+.ethnic-groups-version:focus { border-color: #3b82f6; }
+.ethnic-groups-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ethnic-groups-edit-btn { background: #0f1724; border: 1px solid #253044; color: #94a3b8; font-family: inherit; font-size: 12px; font-weight: 600; padding: 5px 12px; border-radius: 8px; cursor: pointer; transition: background .15s, color .15s, border-color .15s; white-space: nowrap; }
+.ethnic-groups-edit-btn:hover { border-color: #3b82f6; color: #e2e8f0; }
+.ethnic-groups-edit-btn.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+.ethnic-groups-edit-btn.primary:hover { background: #2563eb; border-color: #2563eb; }
+.ethnic-groups-manager { background: #0f1724; border: 1px solid #253044; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.ethnic-groups-manager-head { display: flex; align-items: center; gap: 8px; }
+.ethnic-groups-manager-title { flex: 1; font-size: 11px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: .6px; }
+.ethnic-groups-manager-list { display: flex; flex-direction: column; gap: 6px; }
+.ethnic-groups-manager-row { display: flex; align-items: center; gap: 8px; background: #1a2332; border: 1px solid #253044; border-radius: 8px; padding: 8px 10px; }
+.ethnic-groups-manager-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: #f1f5f9; }
+.ethnic-groups-manager-meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: #64748b; }
+.ethnic-groups-manager-empty { font-size: 12px; color: #64748b; padding: 8px 0; }
+.ethnic-groups-mini-btn { background: #0f1724; border: 1px solid #253044; color: #94a3b8; font-family: inherit; font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 6px; cursor: pointer; transition: background .15s, color .15s, border-color .15s; white-space: nowrap; }
+.ethnic-groups-mini-btn:hover { border-color: #3b82f6; color: #e2e8f0; }
+.ethnic-groups-mini-btn.danger:hover { border-color: #ef4444; color: #f87171; }
+.ethnic-groups-form { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid #253044; padding-top: 10px; }
+.ethnic-groups-form-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.ethnic-groups-field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 120px; }
+.ethnic-groups-field-label { font-size: 10px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: .5px; }
+.ethnic-groups-input { width: 100%; background: #1a2332; color: #f1f5f9; border: 1px solid #253044; border-radius: 8px; padding: 7px 10px; font-family: inherit; font-size: 13px; outline: none; box-sizing: border-box; }
+.ethnic-groups-input:focus { border-color: #3b82f6; }
+.ethnic-groups-check { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: #cbd5e1; cursor: pointer; user-select: none; }
+.ethnic-groups-check input, .ethnic-groups-region-check input { accent-color: #3b82f6; }
+.ethnic-groups-region-list { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; background: #1a2332; border: 1px solid #253044; border-radius: 8px; padding: 6px 8px; }
+.ethnic-groups-region-list::-webkit-scrollbar { width: 8px; }
+.ethnic-groups-region-list::-webkit-scrollbar-track { background: #0f1724; border-radius: 4px; }
+.ethnic-groups-region-list::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
+.ethnic-groups-region-check { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #cbd5e1; cursor: pointer; }
+.ethnic-groups-form-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.ethnic-groups-form-error { font-size: 12px; color: #f87171; }
+.ethnic-groups-rule-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.ethnic-groups-rule-tab { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 8px; border: 1px solid #253044; background: #0f1724; color: #94a3b8; font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: all .15s; }
+.ethnic-groups-rule-tab:hover { border-color: #3b82f6; color: #e2e8f0; }
+.ethnic-groups-rule-tab.active { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+.ethnic-groups-rule-tab-count { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: rgba(255,255,255,.12); font-variant-numeric: tabular-nums; }
+.ethnic-groups-rule-tab.active .ethnic-groups-rule-tab-count { background: rgba(0,0,0,.2); }
+.ethnic-groups-badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(59,130,246,.14); color: #60a5fa; border: 1px solid rgba(59,130,246,.35); white-space: nowrap; }
+.ethnic-groups-match-list { display: flex; flex-direction: column; gap: 10px; }
+.ethnic-groups-match .card-details { align-items: center; }
+.ethnic-groups-empty { padding: 24px; text-align: center; color: #64748b; font-size: 13px; border: 1px dashed #253044; border-radius: 10px; }
 .pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 16px; }
 .page-btn {
     background: #1e293b; border: 1px solid #253044; color: #94a3b8; cursor: pointer;
@@ -310,6 +356,7 @@ select:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,.15)
 <script src="../changelog.js"></script>
 <script src="share.js"></script>
 <script src="matches-map.js"></script>
+<script src="ethnic-groups.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

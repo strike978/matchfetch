@@ -45,6 +45,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
     regionsVersion: null,
     paternalCluster: '',
     showMap: false,
+    showEthnicGroups: false,
     mapSingleOnly: true,
     mapSelection: null,
   }
@@ -1718,7 +1719,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
             }
           }, m.trust('<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>')) : null
         ]),
-        m(VersionSelector),
+        s.showEthnicGroups ? null : m(VersionSelector),
         m(FilterBar),
         m('#fetchGroup', s.selectedGuid && !s.isFetching && !s.fetchComplete && !s.profileLoading && isActiveVersion() ? [
           !s.buttonLabel ? m('.fetch-toggle', {
@@ -2086,7 +2087,7 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
       // Nothing to show when the selected version has no data. While fetching
       // we always show the list so cards stream in as the active version is
       // populated.
-      if (!s.isFetching && s.sessionMatches && !hasVersionData(s.sessionMatches, v)) return m('#matchListResult')
+      if (!s.isFetching && s.sessionMatches && !hasVersionData(s.sessionMatches, v) && !s.showEthnicGroups) return m('#matchListResult')
       if (s.canEdit === null) return m('.spinner', [m('.spinner-ring'), m('.spinner-text', 'Loading...')])
       var key = computeFilterKey(list)
       // Sorting is independent of the filters. Keep it in its own cache so
@@ -2134,7 +2135,8 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
       var totalPages = Math.max(1, Math.ceil(filtered.length / s.pageSize))
       if (s.currentPage > totalPages) s.currentPage = totalPages
       var showingMap = !!s.showMap && typeof AncestryMatchesMap !== 'undefined'
-      var cards = showingMap ? [] : page.map(function (match) { return m(MatchCard, { match: match, guid: s.selectedGuid }) })
+      var showingEthnicGroups = !!s.showEthnicGroups && typeof AncestryEthnicGroups !== 'undefined'
+      var cards = (showingMap || showingEthnicGroups) ? [] : page.map(function (match) { return m(MatchCard, { match: match, guid: s.selectedGuid }) })
       var body
       if (showingMap) {
         body = [m(AncestryMatchesMap.View, {
@@ -2149,6 +2151,30 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
           onResetView: function () { clearFilters() },
           onSelectionChange: function (sel) { s.mapSelection = sel },
           onPick: pickJourneyFromMap
+        })]
+      } else if (showingEthnicGroups) {
+        body = [m(AncestryEthnicGroups.View, {
+          matches: filtered,
+          sessionMatches: s.sessionMatches,
+          profileData: s.profileData,
+          hideNames: s.hideNames,
+          hideRanges: s.hideRanges,
+          dataVersion: _dataVersion,
+          version: String(s.regionsVersion || s.ethnicityVersion || '2026'),
+          versions: getRegionVersions(),
+          regionMap: s.regionMap,
+          regionMapVersion: String(s.ethnicityVersion || ''),
+          onVersionChange: function (v) {
+            s.regionsVersion = v || null
+            _cachedRegionOpts = null
+            s.currentPage = 1
+            m.redraw()
+          },
+          onOpen: function (match) {
+            if (!s.selectedGuid || !match || !match.sampleId) return
+            var sm = s.sessionMatches && s.sessionMatches[match.sampleId]
+            window.open('match.html?guid=' + s.selectedGuid + '&sampleId=' + match.sampleId + (s.hideNames ? '&hideNames=1' : '') + (s.hideRanges ? '' : '&hideRanges=0') + '&canEdit=' + (s.canEdit ? '1' : '0') + '&version=' + (getCurrentVersion(sm) || '2025'), '_blank')
+          }
         })]
       } else {
         body = [
@@ -2169,31 +2195,38 @@ filters: { name: '', cmMin: null, cmMax: null, journeys: [{ journey: '', subjour
               m('span.check-mark'),
               ' Single-journey matches only'
             ])
-          ] : [
+          ] : showingEthnicGroups ? [] : [
             m('span.sort-label', 'Sort by:'),
             m('button.sort-btn' + (s.sortBy === 'cm' ? '.active' : ''), { onclick: function () { setState({ sortBy: 'cm', currentPage: 1 }) } }, 'Relationship'),
             m('button.sort-btn' + (s.sortBy === 'date' ? '.active' : ''), { onclick: function () { setState({ sortBy: 'date', currentPage: 1 }) } }, 'Date')
           ],
           m('.view-toggle', [
-            m('button.view-btn' + (showingMap ? '' : '.active'), {
+            m('button.view-btn' + (!showingMap && !showingEthnicGroups ? '.active' : ''), {
               title: 'Show matches as cards',
               onclick: function () {
-                if (!s.showMap) return
-                if (s.mapSelection) {
+                if (!showingMap && !showingEthnicGroups) return
+                if (showingMap && s.mapSelection) {
                   applyJourneyFilter(s.mapSelection.journeyId, s.mapSelection.subId)
                   return
                 }
-                setState({ showMap: false })
+                setState({ showMap: false, showEthnicGroups: false })
               }
             }, 'List'),
             m('button.view-btn' + (showingMap ? '.active' : ''), {
               title: 'Show these matches on a journey map',
               onclick: function () {
-                if (s.showMap) return
+                if (showingMap) return
                 clearFilters()
-                setState({ showMap: true })
+                setState({ showMap: true, showEthnicGroups: false })
               }
-            }, 'Map')
+            }, 'Map'),
+            m('button.view-btn' + (showingEthnicGroups ? '.active' : ''), {
+              title: 'Show matches grouped by ethnic group',
+              onclick: function () {
+                if (showingEthnicGroups) return
+                setState({ showMap: false, showEthnicGroups: true })
+              }
+            }, 'Ethnic Groups')
           ])
         ])
       ].concat(body))

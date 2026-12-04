@@ -39,17 +39,57 @@
 
   function normalizeGroup(g) {
     if (!g || typeof g !== 'object') return null
-    var regions = Array.isArray(g.regions) ? g.regions.map(String).filter(Boolean) : []
-    if (!regions.length) return null
-    var min = Number(g.min)
-    if (isNaN(min)) min = 0
-    min = Math.max(0, Math.min(100, min))
+
+    var conditions = []
+    var seen = {}
+
+    function addCondition(kind, key, min, max) {
+      key = String(key || '')
+      if (!key) return
+      var id = kind + ':' + key
+      if (seen[id]) return
+      seen[id] = true
+      conditions.push({ kind: kind, key: key, min: clampPct(min), max: parseMax(max) })
+    }
+
+    if (Array.isArray(g.conditions)) {
+      for (var i = 0; i < g.conditions.length; i++) {
+        var c = g.conditions[i]
+        if (!c || typeof c !== 'object') continue
+        if (c.kind === 'macro') {
+          addCondition('macro', c.key, c.min, c.max)
+        } else if (c.kind === 'region') {
+          addCondition('region', c.key, c.min, c.max)
+        } else if (Array.isArray(c.keys)) {
+          // Intermediate region-set shape. Split into per-region conditions.
+          var keys = c.keys.map(String).filter(Boolean)
+          for (var j = 0; j < keys.length; j++) {
+            addCondition('region', keys[j], keys.length === 1 ? c.min : 0, keys.length === 1 ? c.max : null)
+          }
+        }
+      }
+    } else if (Array.isArray(g.regionKeys) || Array.isArray(g.macroKeys)) {
+      var rKeys = Array.isArray(g.regionKeys) ? g.regionKeys.map(String).filter(Boolean) : []
+      var mKeys = Array.isArray(g.macroKeys) ? g.macroKeys.map(String).filter(Boolean) : []
+      for (var r = 0; r < rKeys.length; r++) {
+        addCondition('region', rKeys[r], rKeys.length === 1 ? g.regionMin : 0, rKeys.length === 1 ? g.regionMax : null)
+      }
+      for (var m = 0; m < mKeys.length; m++) {
+        addCondition('macro', mKeys[m], mKeys.length === 1 ? g.macroMin : 0, mKeys.length === 1 ? g.macroMax : null)
+      }
+    } else if (Array.isArray(g.regions)) {
+      var oldKeys = g.regions.map(String).filter(Boolean)
+      for (var k = 0; k < oldKeys.length; k++) {
+        addCondition('region', oldKeys[k], oldKeys.length === 1 ? g.min : 0, null)
+      }
+    }
+
+    if (!conditions.length) return null
     return {
       id: String(g.id || ('g_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7))),
       label: String(g.label || '').trim() || 'Group',
-      min: min,
-      regions: regions,
-      onlyGroup: !!g.onlyGroup
+      conditions: conditions,
+      onlySelected: g.onlySelected != null ? !!g.onlySelected : !!g.onlyGroup
     }
   }
 
@@ -83,9 +123,10 @@
     try { window.localStorage.removeItem(storageKey(version)) } catch (e) { }
   }
 
-  // Convert a packaged rule config into the simpler editable group shape.
-  // The editor supports one "region set + minimum %" requirement per group,
-  // which is how all of the current rules are built.
+  // Convert a packaged rule config into editable per-region / per-macro
+  // conditions. A category with more than one region is split into individual
+  // region conditions; when "only selected" is on those still require the
+  // match to be made up entirely of the category's regions.
   function configToGroups(config) {
     var groups = []
     var rules = config.rules || []
@@ -93,24 +134,52 @@
     for (var i = 0; i < rules.length; i++) {
       var rule = rules[i]
       if (!rule) continue
-      var must = rule.must && rule.must[0]
-      if (!must) continue
-      var regions = []
-      var min = must.min != null ? Number(must.min) : 0
-      if (must.category && categories[must.category]) {
-        regions = (categories[must.category].keys || []).slice()
-      } else if (must.region) {
-        regions = [String(must.region)]
+
+      var conditions = []
+      var seen = {}
+      function addCondition(kind, key, min, max) {
+        key = String(key || '')
+        if (!key) return
+        var id = kind + ':' + key
+        if (seen[id]) return
+        seen[id] = true
+        conditions.push({ kind: kind, key: key, min: clampPct(min), max: parseMax(max) })
       }
-      if (!regions.length) continue
-      var only = rule.only || []
-      var onlyGroup = !!(must.category && only.length === 1 && only[0] === must.category)
+
+      var must = rule.must || []
+      for (var j = 0; j < must.length; j++) {
+        var cond = must[j]
+        if (!cond) continue
+        var min = cond.min != null ? clampPct(cond.min) : 0
+        var max = cond.max != null ? parseMax(cond.max) : null
+        if (cond.region) {
+          addCondition('region', cond.region, min, max)
+        } else if (cond.macro) {
+          addCondition('macro', cond.macro, min, max)
+        } else if (cond.macros && cond.macros.length) {
+          var macroKeys = cond.macros.map(String).filter(Boolean)
+          for (var m = 0; m < macroKeys.length; m++) {
+            addCondition('macro', macroKeys[m], macroKeys.length === 1 ? min : 0, macroKeys.length === 1 ? max : null)
+          }
+        } else if (cond.category && categories[cond.category]) {
+          var keys = (categories[cond.category].keys || []).map(String).filter(Boolean)
+          for (var k = 0; k < keys.length; k++) {
+            addCondition('region', keys[k], keys.length === 1 ? min : 0, keys.length === 1 ? max : null)
+          }
+        }
+      }
+
+      if (!conditions.length) continue
+      var onlySelected = !!(
+        (rule.only && rule.only.length) ||
+        (rule.onlyRegions && rule.onlyRegions.length) ||
+        (rule.onlyMacros && rule.onlyMacros.length)
+      )
       groups.push({
         id: String(rule.id || ('g_' + i)),
         label: String(rule.label || rule.id || ('Group ' + (i + 1))),
-        min: isNaN(min) ? 0 : min,
-        regions: regions.map(String),
-        onlyGroup: onlyGroup
+        conditions: conditions,
+        onlySelected: onlySelected
       })
     }
     return groups
@@ -125,16 +194,44 @@
     }
     for (var i = 0; i < groups.length; i++) {
       var g = groups[i]
-      if (!g || !g.label || !g.regions || !g.regions.length) continue
-      var catId = 'group_' + (g.id || i)
-      config.categories[catId] = { label: g.label, keys: g.regions.slice() }
-      config.rules.push({
-        id: 'rule_' + (g.id || i),
+      if (!g || !g.label || !Array.isArray(g.conditions) || !g.conditions.length) continue
+      var gid = g.id || i
+      var must = []
+      var onlyRegions = []
+      var onlyMacros = []
+
+      for (var j = 0; j < g.conditions.length; j++) {
+        var cond = g.conditions[j]
+        if (!cond) continue
+        var min = clampPct(cond.min)
+        var max = parseMax(cond.max)
+        if (cond.kind === 'macro') {
+          if (!cond.key) continue
+          var macroCond = { macro: String(cond.key), min: min }
+          if (max != null) macroCond.max = max
+          must.push(macroCond)
+          onlyMacros.push(String(cond.key))
+        } else {
+          if (!cond.key) continue
+          var regionCond = { region: String(cond.key), min: min }
+          if (max != null) regionCond.max = max
+          must.push(regionCond)
+          onlyRegions.push(String(cond.key))
+        }
+      }
+
+      if (!must.length) continue
+      var rule = {
+        id: 'rule_' + gid,
         label: g.label,
-        description: (g.min || 0) + '%+ ' + g.label + (g.onlyGroup ? ' and no other ancestry' : ''),
-        must: [{ category: catId, min: g.min != null ? g.min : 0 }],
-        only: g.onlyGroup ? [catId] : []
-      })
+        description: g.label,
+        must: must
+      }
+      if (g.onlySelected) {
+        rule.onlyRegions = uniqueStrings(onlyRegions)
+        rule.onlyMacros = uniqueStrings(onlyMacros)
+      }
+      config.rules.push(rule)
     }
     return config
   }
@@ -180,13 +277,43 @@
     return String(name == null ? '' : name).replace(/\s+/g, ' ').trim()
   }
 
+  function titleize(str) {
+    if (!str) return ''
+    return String(str).replace(/_/g, ' ').replace(/\w\S*/g, function (txt) {
+      return txt.charAt(0).toUpperCase() + txt.substr(1).toLowerCase()
+    })
+  }
+
+  function clampPct(value) {
+    var n = Number(value)
+    if (isNaN(n)) return 0
+    return Math.max(0, Math.min(100, n))
+  }
+
+  function parseMax(value) {
+    if (value == null || value === '') return null
+    var n = Number(value)
+    if (isNaN(n)) return null
+    return Math.max(0, Math.min(100, n))
+  }
+
+  function uniqueStrings(list) {
+    var seen = {}
+    var out = []
+    for (var i = 0; i < list.length; i++) {
+      var value = String(list[i])
+      if (!seen[value]) { seen[value] = true; out.push(value) }
+    }
+    return out
+  }
+
   function byCmDesc(a, b) {
     var ca = a && a.relationship && a.relationship.sharedCentimorgans || 0
     var cb = b && b.relationship && b.relationship.sharedCentimorgans || 0
     return cb - ca
   }
 
-  function matchesRule(rule, byKey, categoryTotals, macroTotals, total, config, index) {
+  function matchesRule(rule, byKey, categoryTotals, macroTotals, macroByKey, total, config, index) {
     var minTotal = rule.minTotalPercent != null
       ? rule.minTotalPercent
       : (config.minTotalPercent != null ? config.minTotalPercent : 100)
@@ -199,22 +326,34 @@
       if (cond.region) pct = byKey[String(cond.region)] || 0
       else if (cond.category) pct = categoryTotals[cond.category] || 0
       else if (cond.macro) pct = macroTotals[cond.macro] || 0
+      else if (cond.macros && cond.macros.length) {
+        for (var mi = 0; mi < cond.macros.length; mi++) pct += macroTotals[String(cond.macros[mi])] || 0
+      }
       if (cond.min != null && pct < cond.min) return false
       if (cond.max != null && pct > cond.max) return false
     }
 
-    var only = rule.only
-    if (only && only.length) {
+    var only = rule.only || []
+    var onlyRegions = rule.onlyRegions || []
+    var onlyMacros = rule.onlyMacros || []
+    if (only.length || onlyRegions.length || onlyMacros.length) {
       var outsideMax = rule.outsideMax != null ? rule.outsideMax : 0
-      var allowed = {}
-      for (var a = 0; a < only.length; a++) allowed[only[a]] = true
+      var allowedCats = {}
+      for (var a = 0; a < only.length; a++) allowedCats[only[a]] = true
+      var allowedRegions = {}
+      for (var r = 0; r < onlyRegions.length; r++) allowedRegions[String(onlyRegions[r])] = true
+      var allowedMacros = {}
+      for (var m = 0; m < onlyMacros.length; m++) allowedMacros[String(onlyMacros[m])] = true
+
       for (var key in byKey) {
         if (!Object.prototype.hasOwnProperty.call(byKey, key)) continue
         if (byKey[key] <= outsideMax) continue
-        var cats = index.byKey[key] || []
-        var ok = false
-        for (var c = 0; c < cats.length; c++) {
-          if (allowed[cats[c]]) { ok = true; break }
+        var ok = !!allowedRegions[key] || !!allowedMacros[macroByKey[key]]
+        if (!ok) {
+          var cats = index.byKey[key] || []
+          for (var c = 0; c < cats.length; c++) {
+            if (allowedCats[cats[c]]) { ok = true; break }
+          }
         }
         if (!ok) return false
       }
@@ -252,6 +391,7 @@
       var byKey = {}
       var categoryTotals = {}
       var macroTotals = {}
+      var macroByKey = {}
 
       for (var ri = 0; ri < regs.length; ri++) {
         var reg = regs[ri]
@@ -273,13 +413,14 @@
 
         var macro = reg.macroRegionKey || 'other'
         macroTotals[macro] = (macroTotals[macro] || 0) + pct
+        macroByKey[key] = macro
       }
 
       if (!(total > 0) || total < minTotal) continue
       checked++
 
       for (var r = 0; r < rules.length; r++) {
-        if (matchesRule(rules[r], byKey, categoryTotals, macroTotals, total, config, index)) {
+        if (matchesRule(rules[r], byKey, categoryTotals, macroTotals, macroByKey, total, config, index)) {
           groups[r].matches.push(match)
           matched++
           break
@@ -385,6 +526,26 @@
     })
   }
 
+  function collectAvailableMacros(sessionMatches, version) {
+    var byKey = {}
+    var sids = Object.keys(sessionMatches || {})
+    for (var i = 0; i < sids.length; i++) {
+      var regs = regionsFor(sessionMatches[sids[i]], version)
+      if (!regs) continue
+      for (var j = 0; j < regs.length; j++) {
+        var reg = regs[j]
+        if (!reg || !(Number(reg.percentage) > 0)) continue
+        var macro = reg.macroRegionKey
+        if (macro && !byKey[macro]) byKey[macro] = titleize(macro)
+      }
+    }
+    return Object.keys(byKey).sort(function (a, b) {
+      return byKey[a].localeCompare(byKey[b])
+    }).map(function (key) {
+      return { key: key, name: byKey[key] }
+    })
+  }
+
   // ------------------------------------------------------------------- UI
 
   function relText(r) {
@@ -468,20 +629,24 @@
     // an async round-trip.
     if (vnode.attrs.regionMap && String(vnode.attrs.regionMapVersion || '') === version) {
       state.availableRegions = regionListFromMap(vnode.attrs.regionMap)
+      state.availableMacros = collectAvailableMacros(vnode.attrs.sessionMatches, version)
       state.availableRegionsLoading = false
       return
     }
 
     state.availableRegions = null
+    state.availableMacros = null
     state.availableRegionsLoading = true
     loadRegionList(version, vnode.attrs).then(function (list) {
       if (state.availableRegionsVersion !== version) return
       state.availableRegions = list.length ? list : collectAvailableRegions(vnode.attrs.sessionMatches, version)
+      state.availableMacros = collectAvailableMacros(vnode.attrs.sessionMatches, version)
       state.availableRegionsLoading = false
       if (typeof m !== 'undefined') m.redraw()
     }).catch(function () {
       if (state.availableRegionsVersion !== version) return
       state.availableRegions = collectAvailableRegions(vnode.attrs.sessionMatches, version)
+      state.availableMacros = collectAvailableMacros(vnode.attrs.sessionMatches, version)
       state.availableRegionsLoading = false
       if (typeof m !== 'undefined') m.redraw()
     })
@@ -493,16 +658,20 @@
     if (!state.showManager) {
       state.editing = null
       state.formError = ''
-      state.regionSearch = ''
     }
     m.redraw()
   }
 
   function openAddForm(vnode) {
     var state = vnode.state
-    state.editing = { index: -1, label: '', min: 90, onlyGroup: true, regions: {} }
+    state.editing = {
+      index: -1,
+      label: '',
+      conditions: {},
+      search: '',
+      onlySelected: true
+    }
     state.formError = ''
-    state.regionSearch = ''
     ensureAvailableRegions(vnode)
     m.redraw()
   }
@@ -511,17 +680,26 @@
     var state = vnode.state
     var group = state.groups && state.groups[index]
     if (!group) return
-    var selected = {}
-    for (var i = 0; i < group.regions.length; i++) selected[String(group.regions[i])] = true
+
+    var conditions = {}
+    for (var i = 0; i < group.conditions.length; i++) {
+      var cond = group.conditions[i]
+      conditions[cond.kind + ':' + cond.key] = {
+        kind: cond.kind,
+        key: cond.key,
+        min: cond.min,
+        max: cond.max != null ? cond.max : ''
+      }
+    }
+
     state.editing = {
       index: index,
       label: group.label,
-      min: group.min,
-      onlyGroup: group.onlyGroup,
-      regions: selected
+      conditions: conditions,
+      search: '',
+      onlySelected: group.onlySelected
     }
     state.formError = ''
-    state.regionSearch = ''
     ensureAvailableRegions(vnode)
     m.redraw()
   }
@@ -543,24 +721,52 @@
     if (!form) return
 
     var label = String(form.label || '').trim()
-    var min = Number(form.min)
-    var regionKeys = []
-    for (var key in form.regions) {
-      if (form.regions[key]) regionKeys.push(key)
-    }
-
     if (!label) { state.formError = 'Enter a group name.'; m.redraw(); return }
-    if (isNaN(min) || min < 0 || min > 100) { state.formError = 'Minimum % must be between 0 and 100.'; m.redraw(); return }
-    if (!regionKeys.length) { state.formError = 'Select at least one region.'; m.redraw(); return }
+
+    var conditions = []
+    for (var id in form.conditions) {
+      var cond = form.conditions[id]
+      if (!cond || !cond.key) continue
+      var min = cond.min != null && cond.min !== '' ? Number(cond.min) : 0
+      if (isNaN(min) || min < 0 || min > 100) {
+        state.formError = 'Minimum % must be between 0 and 100.'
+        m.redraw()
+        return
+      }
+      var max = null
+      if (cond.max != null && cond.max !== '') {
+        max = Number(cond.max)
+        if (isNaN(max) || max < 0 || max > 100) {
+          state.formError = 'Maximum % must be between 0 and 100.'
+          m.redraw()
+          return
+        }
+        if (max < min) {
+          state.formError = 'Maximum % must be at least the minimum %.'
+          m.redraw()
+          return
+        }
+      }
+      conditions.push({
+        kind: cond.kind === 'macro' ? 'macro' : 'region',
+        key: String(cond.key),
+        min: min,
+        max: max
+      })
+    }
+    if (!conditions.length) {
+      state.formError = 'Select at least one region or macro region.'
+      m.redraw()
+      return
+    }
 
     var group = {
       id: form.index >= 0 && state.groups[form.index]
         ? state.groups[form.index].id
         : ('g_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7)),
       label: label,
-      min: min,
-      regions: regionKeys,
-      onlyGroup: !!form.onlyGroup
+      conditions: conditions,
+      onlySelected: !!form.onlySelected
     }
 
     var groups = state.groups ? state.groups.slice() : []
@@ -624,76 +830,112 @@
   function renderForm(vnode) {
     var state = vnode.state
     var form = state.editing
-    var allRegions = (state.availableRegions || []).slice()
-    var known = {}
-    for (var i = 0; i < allRegions.length; i++) known[allRegions[i].key] = true
-    for (var selectedKey in form.regions) {
-      if (form.regions[selectedKey] && !known[selectedKey]) {
-        allRegions.push({ key: selectedKey, name: selectedKey })
-        known[selectedKey] = true
-      }
+
+    var items = []
+    var macros = state.availableMacros || []
+    for (var i = 0; i < macros.length; i++) {
+      items.push({ kind: 'macro', key: macros[i].key, name: macros[i].name })
+    }
+    var regions = state.availableRegions || []
+    for (var j = 0; j < regions.length; j++) {
+      items.push({ kind: 'region', key: regions[j].key, name: regions[j].name })
     }
 
-    var query = String(state.regionSearch || '').toLowerCase()
-    var regions = allRegions.filter(function (r) {
-      return !query || r.name.toLowerCase().indexOf(query) !== -1
+    // Keep selected items visible even if they are not in the loaded lists.
+    var known = {}
+    for (var n = 0; n < items.length; n++) known[items[n].kind + ':' + items[n].key] = true
+    for (var selectedId in form.conditions) {
+      if (known[selectedId]) continue
+      var selected = form.conditions[selectedId]
+      items.push({
+        kind: selected.kind,
+        key: selected.key,
+        name: selected.kind === 'macro' ? titleize(selected.key) : selected.key
+      })
+      known[selectedId] = true
+    }
+
+    var query = String(form.search || '').toLowerCase()
+    var filtered = items.filter(function (item) {
+      return !query || item.name.toLowerCase().indexOf(query) !== -1
     })
 
     var selectedCount = 0
-    for (var key in form.regions) if (form.regions[key]) selectedCount++
+    for (var id in form.conditions) selectedCount++
 
-    var regionBody
-    if (state.availableRegionsLoading && !allRegions.length) {
-      regionBody = m('.ethnic-groups-manager-empty', 'Loading regions\u2026')
-    } else if (!regions.length) {
-      regionBody = m('.ethnic-groups-manager-empty', allRegions.length ? 'No regions match your search.' : 'No regions available for this version.')
+    var listBody
+    if (state.availableRegionsLoading && !items.length) {
+      listBody = m('.ethnic-groups-manager-empty', 'Loading regions\u2026')
+    } else if (!filtered.length) {
+      listBody = m('.ethnic-groups-manager-empty', items.length ? 'No regions match your search.' : 'No regions available for this version.')
     } else {
-      regionBody = regions.map(function (r) {
-        return m('label.ethnic-groups-region-check', { key: r.key }, [
-          m('input', {
-            type: 'checkbox',
-            checked: !!form.regions[r.key],
-            onchange: function (e) { form.regions[r.key] = e.target.checked; m.redraw() }
-          }),
-          m('span', r.name)
+      listBody = filtered.map(function (item) {
+        var id = item.kind + ':' + item.key
+        var cond = form.conditions[id]
+        return m('.ethnic-groups-region-row', { key: id }, [
+          m('label.ethnic-groups-region-check', [
+            m('input', {
+              type: 'checkbox',
+              checked: !!cond,
+              onchange: function (e) {
+                if (e.target.checked) {
+                  form.conditions[id] = { kind: item.kind, key: item.key, min: 0, max: '' }
+                } else {
+                  delete form.conditions[id]
+                }
+                m.redraw()
+              }
+            }),
+            m('span', item.name),
+            item.kind === 'macro' ? m('span.ethnic-groups-macro-tag', 'Macro') : null
+          ]),
+          cond ? m('.ethnic-groups-item-range', [
+            m('label.ethnic-groups-inline-field', [
+              m('span', 'Min'),
+              m('input.ethnic-groups-range-input', {
+                type: 'number', min: 0, max: 100, value: cond.min,
+                oninput: function (e) { cond.min = e.target.value }
+              })
+            ]),
+            m('label.ethnic-groups-inline-field', [
+              m('span', 'Max'),
+              m('input.ethnic-groups-range-input', {
+                type: 'number', min: 0, max: 100, value: cond.max, placeholder: 'None',
+                oninput: function (e) { cond.max = e.target.value }
+              })
+            ])
+          ]) : null
         ])
       })
     }
 
     return m('.ethnic-groups-form', [
-      m('.ethnic-groups-form-row', [
-        m('label.ethnic-groups-field', [
-          m('span.ethnic-groups-field-label', 'Group name'),
-          m('input.ethnic-groups-input', {
-            value: form.label,
-            placeholder: 'e.g. Sephardic Jewish',
-            oninput: function (e) { form.label = e.target.value }
-          })
+      m('label.ethnic-groups-field', [
+        m('span.ethnic-groups-field-label', 'Group name'),
+        m('input.ethnic-groups-input', {
+          value: form.label,
+          placeholder: 'e.g. Sephardic Jewish',
+          oninput: function (e) { form.label = e.target.value }
+        })
+      ]),
+      m('.ethnic-groups-condition', [
+        m('.ethnic-groups-condition-head', [
+          m('.ethnic-groups-condition-title', 'Regions & macro regions (' + selectedCount + ' selected)')
         ]),
-        m('label.ethnic-groups-field', [
-          m('span.ethnic-groups-field-label', 'Minimum %'),
-          m('input.ethnic-groups-input', {
-            type: 'number', min: 0, max: 100, value: form.min,
-            oninput: function (e) { form.min = e.target.value }
-          })
-        ])
+        m('input.ethnic-groups-input', {
+          placeholder: 'Search regions and macro regions\u2026',
+          value: form.search || '',
+          oninput: function (e) { form.search = e.target.value; m.redraw() }
+        }),
+        m('.ethnic-groups-region-list', listBody)
       ]),
       m('label.ethnic-groups-check', [
         m('input', {
           type: 'checkbox',
-          checked: form.onlyGroup,
-          onchange: function (e) { form.onlyGroup = e.target.checked; m.redraw() }
+          checked: form.onlySelected,
+          onchange: function (e) { form.onlySelected = e.target.checked; m.redraw() }
         }),
         'Only count matches with no other ancestry'
-      ]),
-      m('.ethnic-groups-field', [
-        m('span.ethnic-groups-field-label', 'Regions (' + selectedCount + ' selected)'),
-        m('input.ethnic-groups-input', {
-          placeholder: 'Search regions\u2026',
-          value: state.regionSearch,
-          oninput: function (e) { state.regionSearch = e.target.value; m.redraw() }
-        }),
-        m('.ethnic-groups-region-list', regionBody)
       ]),
       state.formError ? m('.ethnic-groups-form-error', state.formError) : null,
       m('.ethnic-groups-form-actions', [
@@ -705,6 +947,22 @@
         }, 'Save group')
       ])
     ])
+  }
+
+  function groupMeta(group) {
+    var regions = 0
+    var macros = 0
+    var conditions = group.conditions || []
+    for (var i = 0; i < conditions.length; i++) {
+      if (conditions[i].kind === 'macro') macros++
+      else regions++
+    }
+    var parts = []
+    if (regions) parts.push(regions + ' region' + (regions === 1 ? '' : 's'))
+    if (macros) parts.push(macros + ' macro' + (macros === 1 ? '' : 's'))
+    if (!parts.length) parts.push('No conditions')
+    if (group.onlySelected) parts.push('only')
+    return parts.join(' \u00b7 ')
   }
 
   function renderManager(vnode) {
@@ -730,10 +988,7 @@
       body = m('.ethnic-groups-manager-list', state.groups.map(function (group, index) {
         return m('.ethnic-groups-manager-row', { key: group.id || index }, [
           m('.ethnic-groups-manager-name', group.label),
-          m('.ethnic-groups-manager-meta', [
-            (group.min || 0) + '%+ \u00b7 ',
-            group.regions.length + ' region' + (group.regions.length === 1 ? '' : 's')
-          ]),
+          m('.ethnic-groups-manager-meta', groupMeta(group)),
           m('button.ethnic-groups-mini-btn', {
             onclick: function () { openEditForm(vnode, index) }
           }, 'Edit'),
@@ -762,8 +1017,8 @@
     state.showManager = false
     state.editing = null
     state.formError = ''
-    state.regionSearch = ''
     state.availableRegions = null
+    state.availableMacros = null
     state.availableRegionsVersion = null
     state.availableRegionsLoading = false
 
@@ -792,8 +1047,8 @@
       vnode.state.showManager = false
       vnode.state.editing = null
       vnode.state.formError = ''
-      vnode.state.regionSearch = ''
       vnode.state.availableRegions = null
+      vnode.state.availableMacros = null
       vnode.state.availableRegionsVersion = null
       vnode.state.availableRegionsLoading = false
     },

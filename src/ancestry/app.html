@@ -218,11 +218,14 @@ select:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,.15)
 .ethnic-groups-region-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 3px 0; }
 .ethnic-groups-region-row .ethnic-groups-region-check { flex: 1; min-width: 150px; }
 .ethnic-groups-macro-tag { font-size: 9px; font-weight: 700; color: #a78bfa; background: rgba(139,92,246,.14); border: 1px solid rgba(139,92,246,.3); border-radius: 4px; padding: 1px 5px; text-transform: uppercase; letter-spacing: .4px; }
+.ethnic-groups-macro-group { display: flex; flex-direction: column; gap: 2px; }
+.ethnic-groups-macro-group + .ethnic-groups-macro-group { border-top: 1px solid #253044; margin-top: 4px; padding-top: 4px; }
+.ethnic-groups-macro-group-title { padding: 2px 0; font-weight: 700; color: #cbd5e1; }
+.ethnic-groups-macro-child { padding-left: 18px; }
 .ethnic-groups-item-range { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .ethnic-groups-inline-field { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; font-weight: 600; color: #64748b; }
 .ethnic-groups-range-input { width: 54px; background: #0f1724; color: #f1f5f9; border: 1px solid #253044; border-radius: 6px; padding: 3px 5px; font-family: inherit; font-size: 11px; outline: none; text-align: center; }
 .ethnic-groups-range-input:focus { border-color: #3b82f6; }
-.ethnic-groups-condition .ethnic-groups-region-list { max-height: 160px; }
 .ethnic-groups-field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 120px; }
 .ethnic-groups-field-label { font-size: 10px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: .5px; }
 .ethnic-groups-input { width: 100%; background: #1a2332; color: #f1f5f9; border: 1px solid #253044; border-radius: 8px; padding: 7px 10px; font-family: inherit; font-size: 13px; outline: none; box-sizing: border-box; }

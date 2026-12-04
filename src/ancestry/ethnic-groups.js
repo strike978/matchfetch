@@ -546,6 +546,23 @@
     })
   }
 
+  function collectRegionMacros(sessionMatches, version) {
+    var map = {}
+    var sids = Object.keys(sessionMatches || {})
+    for (var i = 0; i < sids.length; i++) {
+      var regs = regionsFor(sessionMatches[sids[i]], version)
+      if (!regs) continue
+      for (var j = 0; j < regs.length; j++) {
+        var reg = regs[j]
+        if (!reg || !(Number(reg.percentage) > 0)) continue
+        var key = String(reg.key || '')
+        if (!key || !reg.macroRegionKey) continue
+        map[key] = String(reg.macroRegionKey)
+      }
+    }
+    return map
+  }
+
   // ------------------------------------------------------------------- UI
 
   function relText(r) {
@@ -630,23 +647,27 @@
     if (vnode.attrs.regionMap && String(vnode.attrs.regionMapVersion || '') === version) {
       state.availableRegions = regionListFromMap(vnode.attrs.regionMap)
       state.availableMacros = collectAvailableMacros(vnode.attrs.sessionMatches, version)
+      state.regionMacros = collectRegionMacros(vnode.attrs.sessionMatches, version)
       state.availableRegionsLoading = false
       return
     }
 
     state.availableRegions = null
     state.availableMacros = null
+    state.regionMacros = null
     state.availableRegionsLoading = true
     loadRegionList(version, vnode.attrs).then(function (list) {
       if (state.availableRegionsVersion !== version) return
       state.availableRegions = list.length ? list : collectAvailableRegions(vnode.attrs.sessionMatches, version)
       state.availableMacros = collectAvailableMacros(vnode.attrs.sessionMatches, version)
+      state.regionMacros = collectRegionMacros(vnode.attrs.sessionMatches, version)
       state.availableRegionsLoading = false
       if (typeof m !== 'undefined') m.redraw()
     }).catch(function () {
       if (state.availableRegionsVersion !== version) return
       state.availableRegions = collectAvailableRegions(vnode.attrs.sessionMatches, version)
       state.availableMacros = collectAvailableMacros(vnode.attrs.sessionMatches, version)
+      state.regionMacros = collectRegionMacros(vnode.attrs.sessionMatches, version)
       state.availableRegionsLoading = false
       if (typeof m !== 'undefined') m.redraw()
     })
@@ -838,76 +859,162 @@
     }
     var regions = state.availableRegions || []
     for (var j = 0; j < regions.length; j++) {
-      items.push({ kind: 'region', key: regions[j].key, name: regions[j].name })
+      var regionKey = regions[j].key
+      var regionMacro = state.regionMacros && state.regionMacros[regionKey]
+      if (!regionMacro) continue
+      items.push({ kind: 'region', key: regionKey, name: regions[j].name, macro: regionMacro })
     }
+
+    var byId = {}
+    for (var n = 0; n < items.length; n++) byId[items[n].kind + ':' + items[n].key] = items[n]
 
     // Keep selected items visible even if they are not in the loaded lists.
-    var known = {}
-    for (var n = 0; n < items.length; n++) known[items[n].kind + ':' + items[n].key] = true
     for (var selectedId in form.conditions) {
-      if (known[selectedId]) continue
+      if (byId[selectedId]) continue
       var selected = form.conditions[selectedId]
-      items.push({
+      var fallback = {
         kind: selected.kind,
         key: selected.key,
-        name: selected.kind === 'macro' ? titleize(selected.key) : selected.key
-      })
-      known[selectedId] = true
+        name: selected.kind === 'macro' ? titleize(selected.key) : selected.key,
+        macro: selected.kind === 'region' && state.regionMacros ? state.regionMacros[selected.key] || null : null
+      }
+      items.push(fallback)
+      byId[selectedId] = fallback
     }
 
-    var query = String(form.search || '').toLowerCase()
-    var filtered = items.filter(function (item) {
-      return !query || item.name.toLowerCase().indexOf(query) !== -1
-    })
+    // Group regions under their macro regions.
+    var groupsByKey = {}
+    var groups = []
+    for (var mi = 0; mi < items.length; mi++) {
+      var item = items[mi]
+      if (item.kind !== 'macro') continue
+      var group = groupsByKey[item.key]
+      if (!group) {
+        group = groupsByKey[item.key] = { key: item.key, name: item.name, macroItem: item, regions: [] }
+        groups.push(group)
+      }
+    }
+    var otherGroup = null
+    for (var ri = 0; ri < items.length; ri++) {
+      var region = items[ri]
+      if (region.kind !== 'region') continue
+      var group = region.macro ? groupsByKey[region.macro] : null
+      if (!group) {
+        if (!otherGroup) {
+          otherGroup = { key: null, name: 'Other regions', macroItem: null, regions: [] }
+          groups.push(otherGroup)
+        }
+        group = otherGroup
+      }
+      group.regions.push(region)
+    }
+    for (var gi = 0; gi < groups.length; gi++) {
+      groups[gi].regions.sort(function (a, b) { return a.name.localeCompare(b.name) })
+    }
+    groups.sort(function (a, b) { return a.name.localeCompare(b.name) })
 
-    var selectedCount = 0
-    for (var id in form.conditions) selectedCount++
+    var query = String(form.search || '').toLowerCase()
+    var visibleGroups = []
+    for (var vi = 0; vi < groups.length; vi++) {
+      var g = groups[vi]
+      var macroSelected = !!(g.macroItem && form.conditions['macro:' + g.key])
+      var macroMatches = !!g.macroItem && (!query || g.macroItem.name.toLowerCase().indexOf(query) !== -1)
+      var visibleRegions = g.regions.filter(function (region) {
+        var id = 'region:' + region.key
+        return !query || region.name.toLowerCase().indexOf(query) !== -1 || !!form.conditions[id]
+      })
+      if (query) {
+        if (!macroMatches && !macroSelected && !visibleRegions.length) continue
+      } else {
+        if (!g.macroItem && !visibleRegions.length) continue
+      }
+      visibleGroups.push({ group: g, regions: visibleRegions })
+    }
+
+    function rangeFields(cond) {
+      return m('.ethnic-groups-item-range', [
+        m('label.ethnic-groups-inline-field', [
+          m('span', 'Min'),
+          m('input.ethnic-groups-range-input', {
+            type: 'number', min: 0, max: 100, value: cond.min,
+            oninput: function (e) { cond.min = e.target.value }
+          })
+        ]),
+        m('label.ethnic-groups-inline-field', [
+          m('span', 'Max'),
+          m('input.ethnic-groups-range-input', {
+            type: 'number', min: 0, max: 100, value: cond.max, placeholder: 'None',
+            oninput: function (e) { cond.max = e.target.value }
+          })
+        ])
+      ])
+    }
 
     var listBody
     if (state.availableRegionsLoading && !items.length) {
       listBody = m('.ethnic-groups-manager-empty', 'Loading regions\u2026')
-    } else if (!filtered.length) {
-      listBody = m('.ethnic-groups-manager-empty', items.length ? 'No regions match your search.' : 'No regions available for this version.')
+    } else if (!visibleGroups.length) {
+      listBody = m('.ethnic-groups-manager-empty', items.length
+        ? (query ? 'No regions match your search.' : 'No regions available.')
+        : 'No regions available for this version.')
     } else {
-      listBody = filtered.map(function (item) {
-        var id = item.kind + ':' + item.key
-        var cond = form.conditions[id]
-        return m('.ethnic-groups-region-row', { key: id }, [
-          m('label.ethnic-groups-region-check', [
-            m('input', {
-              type: 'checkbox',
-              checked: !!cond,
-              onchange: function (e) {
-                if (e.target.checked) {
-                  form.conditions[id] = { kind: item.kind, key: item.key, min: 0, max: '' }
-                } else {
-                  delete form.conditions[id]
+      listBody = visibleGroups.map(function (entry) {
+        var g = entry.group
+        var rows = []
+        if (g.macroItem) {
+          var macroId = 'macro:' + g.key
+          var macroCond = form.conditions[macroId]
+          rows.push(m('.ethnic-groups-region-row.ethnic-groups-macro-group-title', { key: 'group:' + g.key }, [
+            m('label.ethnic-groups-region-check', [
+              m('input', {
+                type: 'checkbox',
+                checked: !!macroCond,
+                onchange: function (e) {
+                  if (e.target.checked) {
+                    form.conditions[macroId] = { kind: 'macro', key: g.key, min: 0, max: '' }
+                  } else {
+                    delete form.conditions[macroId]
+                  }
+                  m.redraw()
                 }
-                m.redraw()
-              }
-            }),
-            m('span', item.name),
-            item.kind === 'macro' ? m('span.ethnic-groups-macro-tag', 'Macro') : null
-          ]),
-          cond ? m('.ethnic-groups-item-range', [
-            m('label.ethnic-groups-inline-field', [
-              m('span', 'Min'),
-              m('input.ethnic-groups-range-input', {
-                type: 'number', min: 0, max: 100, value: cond.min,
-                oninput: function (e) { cond.min = e.target.value }
-              })
+              }),
+              m('span', g.name),
+              m('span.ethnic-groups-macro-tag', 'Macro')
             ]),
-            m('label.ethnic-groups-inline-field', [
-              m('span', 'Max'),
-              m('input.ethnic-groups-range-input', {
-                type: 'number', min: 0, max: 100, value: cond.max, placeholder: 'None',
-                oninput: function (e) { cond.max = e.target.value }
-              })
-            ])
-          ]) : null
-        ])
+            macroCond ? rangeFields(macroCond) : null
+          ]))
+        } else {
+          rows.push(m('.ethnic-groups-macro-group-title', { key: 'group:other' }, g.name))
+        }
+
+        var regionRows = entry.regions.map(function (region) {
+          var id = 'region:' + region.key
+          var cond = form.conditions[id]
+          return m('.ethnic-groups-region-row.ethnic-groups-macro-child', { key: id }, [
+            m('label.ethnic-groups-region-check', [
+              m('input', {
+                type: 'checkbox',
+                checked: !!cond,
+                onchange: function (e) {
+                  if (e.target.checked) {
+                    form.conditions[id] = { kind: 'region', key: region.key, min: 0, max: '' }
+                  } else {
+                    delete form.conditions[id]
+                  }
+                  m.redraw()
+                }
+              }),
+              m('span', region.name)
+            ]),
+            cond ? rangeFields(cond) : null
+          ])
+        })
+
+        return m('.ethnic-groups-macro-group', { key: g.key || 'other' }, rows.concat(regionRows))
       })
     }
+
+    var selectedCount = Object.keys(form.conditions).length
 
     return m('.ethnic-groups-form', [
       m('label.ethnic-groups-field', [
@@ -948,7 +1055,6 @@
       ])
     ])
   }
-
   function groupMeta(group) {
     var regions = 0
     var macros = 0
@@ -1019,6 +1125,7 @@
     state.formError = ''
     state.availableRegions = null
     state.availableMacros = null
+    state.regionMacros = null
     state.availableRegionsVersion = null
     state.availableRegionsLoading = false
 
@@ -1049,6 +1156,7 @@
       vnode.state.formError = ''
       vnode.state.availableRegions = null
       vnode.state.availableMacros = null
+      vnode.state.regionMacros = null
       vnode.state.availableRegionsVersion = null
       vnode.state.availableRegionsLoading = false
     },

@@ -9,7 +9,7 @@ MatchFetch brings all your DNA matches into one place. Pull down every match or 
 - **Fetch all your matches**, or limit them by count or cM range. If a fetch is interrupted, you can pick up right where you left off.
 - **Browse matches in a card layout** with photos, names, and shared cM/segments. Filter by name, cM range, and more.
 - **Explore each match in detail** with ethnicity breakdowns and interactive maps.
-- **Ethnic Groups view** - see which matches meet your ancestry rules for 2025 or 2026, and add, edit, or remove your own groups.
+- **Ethnic Groups view** - see which matches meet your ancestry rules for 2025 or 2026, and add, edit, remove, export, or import your own groups.
 - **Everything is saved locally** in IndexedDB, so you only fetch once. No re-fetching needed after the initial load.
 - **Switch between profiles and DNA services**, each keeping its own data.
 - **Import / export your data** as JSON anytime for a backup.

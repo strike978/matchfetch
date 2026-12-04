@@ -1,6 +1,14 @@
 {
   "entries": [
     {
+      "version": "2.5.1",
+      "date": "December 4, 2026",
+      "changes": [
+        "The Ethnic Groups editor now groups regions under their macro regions, with a separate Min % and Max % for each selected region or macro region.",
+        "Added Export and Import for ethnic groups, so you can back up and restore your groups for every version."
+      ]
+    },
+    {
       "version": "2.5.0",
       "date": "December 3, 2026",
       "changes": [

@@ -848,6 +848,143 @@
     })
   }
 
+  function dateStamp() {
+    var d = new Date()
+    function p(n) { return (n < 10 ? '0' : '') + n }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+  }
+
+  function exportEthnicGroups(vnode) {
+    var state = vnode.state
+    var version = String(vnode.attrs.version || '2026')
+    var payload = {
+      type: 'matchfetch-ethnic-groups',
+      formatVersion: 1,
+      exportedAt: new Date().toISOString(),
+      groups: {}
+    }
+
+    try {
+      for (var i = 0; i < window.localStorage.length; i++) {
+        var key = window.localStorage.key(i)
+        if (!key || key.indexOf(STORAGE_PREFIX) !== 0) continue
+        var storedVersion = key.slice(STORAGE_PREFIX.length)
+        var stored = readStoredGroups(storedVersion)
+        if (stored !== null) payload.groups[storedVersion] = stored
+      }
+    } catch (e) { }
+
+    if (state.groups) payload.groups[version] = state.groups
+
+    var versions = Object.keys(payload.groups).sort()
+    if (!versions.length) {
+      state.managerMessage = 'No groups to export.'
+      state.managerError = true
+      m.redraw()
+      return
+    }
+
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    var url = URL.createObjectURL(blob)
+    var link = document.createElement('a')
+    link.href = url
+    link.download = 'matchfetch-ethnic-groups-' + dateStamp() + '.json'
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+
+    state.managerMessage = 'Exported groups for ' + versions.join(', ') + '.'
+    state.managerError = false
+    m.redraw()
+  }
+
+  function importEthnicGroups(vnode) {
+    var state = vnode.state
+    var version = String(vnode.attrs.version || '2026')
+
+    var input = document.createElement('input')
+    input.type = 'file'
+    input.accept = '.json,application/json'
+    input.style.display = 'none'
+    document.body.appendChild(input)
+
+    input.onchange = function () {
+      var file = input.files && input.files[0]
+      if (input.parentNode) input.parentNode.removeChild(input)
+      if (!file) return
+
+      var reader = new FileReader()
+      reader.onload = function () {
+        try {
+          var data = JSON.parse(reader.result)
+          var byVersion = {}
+          if (Array.isArray(data)) {
+            byVersion[version] = data
+          } else if (data && data.groups && typeof data.groups === 'object' && !Array.isArray(data.groups)) {
+            for (var v in data.groups) {
+              if (Array.isArray(data.groups[v])) byVersion[String(v)] = data.groups[v]
+            }
+          } else {
+            throw new Error('Unrecognized file format.')
+          }
+
+          var versions = Object.keys(byVersion)
+          if (!versions.length) throw new Error('No groups found in the file.')
+
+          var normalized = {}
+          for (var i = 0; i < versions.length; i++) {
+            var ver = versions[i]
+            var list = byVersion[ver]
+            var out = []
+            for (var j = 0; j < list.length; j++) {
+              var group = normalizeGroup(list[j])
+              if (group) out.push(group)
+            }
+            if (list.length && !out.length) throw new Error('No valid groups found for ' + ver + '.')
+            normalized[ver] = out
+          }
+
+          versions.sort()
+          if (!window.confirm('Import groups for ' + versions.join(', ') + '? This will replace custom groups for those versions.')) return
+
+          for (var k = 0; k < versions.length; k++) {
+            var v2 = versions[k]
+            if (!writeStoredGroups(v2, normalized[v2])) throw new Error('Could not save groups for ' + v2 + '.')
+          }
+
+          if (normalized[version]) {
+            state.groups = normalized[version]
+            state.custom = true
+            state.config = groupsToConfig(version, state.groups)
+            state.editing = null
+            state.page = 1
+            state.ruleIndex = 0
+          }
+
+          state.managerMessage = 'Imported groups for ' + versions.join(', ') + '.'
+          state.managerError = false
+          m.redraw()
+        } catch (err) {
+          state.managerMessage = 'Could not import: ' + (err && err.message || String(err))
+          state.managerError = true
+          m.redraw()
+        }
+      }
+      reader.onerror = function () {
+        state.managerMessage = 'Could not read the selected file.'
+        state.managerError = true
+        m.redraw()
+      }
+      reader.readAsText(file)
+    }
+
+    input.click()
+    setTimeout(function () {
+      if (input.parentNode) input.parentNode.removeChild(input)
+    }, 60000)
+  }
+
   function renderForm(vnode) {
     var state = vnode.state
     var form = state.editing
@@ -921,7 +1058,7 @@
       var macroMatches = !!g.macroItem && (!query || g.macroItem.name.toLowerCase().indexOf(query) !== -1)
       var visibleRegions = g.regions.filter(function (region) {
         var id = 'region:' + region.key
-        return !query || region.name.toLowerCase().indexOf(query) !== -1 || !!form.conditions[id]
+        return macroMatches || !query || region.name.toLowerCase().indexOf(query) !== -1 || !!form.conditions[id]
       })
       if (query) {
         if (!macroMatches && !macroSelected && !visibleRegions.length) continue
@@ -1080,12 +1217,24 @@
       m('button.ethnic-groups-mini-btn', {
         onclick: function () { openAddForm(vnode) }
       }, 'Add group'),
+      m('button.ethnic-groups-mini-btn', {
+        title: 'Export ethnic groups',
+        onclick: function () { exportEthnicGroups(vnode) }
+      }, 'Export'),
+      m('button.ethnic-groups-mini-btn', {
+        title: 'Import ethnic groups',
+        onclick: function () { importEthnicGroups(vnode) }
+      }, 'Import'),
       state.custom ? m('button.ethnic-groups-mini-btn', {
         onclick: function () { resetGroups(vnode) }
       }, 'Reset') : null
     ])
 
-    if (state.editing) return m('.ethnic-groups-manager', [head, renderForm(vnode)])
+    var message = state.managerMessage
+      ? m('.ethnic-groups-manager-message' + (state.managerError ? '.error' : ''), state.managerMessage)
+      : null
+
+    if (state.editing) return m('.ethnic-groups-manager', [head, message, renderForm(vnode)])
 
     var body
     if (!state.groups.length) {
@@ -1105,7 +1254,7 @@
       }))
     }
 
-    return m('.ethnic-groups-manager', [head, body])
+    return m('.ethnic-groups-manager', [head, message, body])
   }
 
   // ------------------------------------------------------------------ view
@@ -1123,6 +1272,8 @@
     state.showManager = false
     state.editing = null
     state.formError = ''
+    state.managerMessage = ''
+    state.managerError = false
     state.availableRegions = null
     state.availableMacros = null
     state.regionMacros = null
@@ -1154,6 +1305,8 @@
       vnode.state.showManager = false
       vnode.state.editing = null
       vnode.state.formError = ''
+      vnode.state.managerMessage = ''
+      vnode.state.managerError = false
       vnode.state.availableRegions = null
       vnode.state.availableMacros = null
       vnode.state.regionMacros = null

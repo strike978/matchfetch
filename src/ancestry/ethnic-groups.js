@@ -119,10 +119,6 @@
     }
   }
 
-  function clearStoredGroups(version) {
-    try { window.localStorage.removeItem(storageKey(version)) } catch (e) { }
-  }
-
   // Convert a packaged rule config into editable per-region / per-macro
   // conditions. A category with more than one region is split into individual
   // region conditions; when "only selected" is on those still require the
@@ -690,6 +686,7 @@
       label: '',
       conditions: {},
       search: '',
+      showAllAdd: false,
       onlySelected: true
     }
     state.formError = ''
@@ -718,6 +715,7 @@
       label: group.label,
       conditions: conditions,
       search: '',
+      showAllAdd: false,
       onlySelected: group.onlySelected
     }
     state.formError = ''
@@ -822,30 +820,6 @@
     state.page = 1
     state.ruleIndex = 0
     m.redraw()
-  }
-
-  function resetGroups(vnode) {
-    var state = vnode.state
-    var version = String(vnode.attrs.version || '2026')
-    if (!window.confirm('Restore the default groups for ' + version + '?')) return
-
-    clearStoredGroups(version)
-    delete configPromises[version]
-    loadDefaultConfig(version).then(function (config) {
-      if (state.configVersion !== version) return
-      state.groups = configToGroups(config)
-      state.config = groupsToConfig(version, state.groups)
-      state.custom = false
-      state.editing = null
-      state.formError = ''
-      state.showManager = true
-      state.page = 1
-      state.ruleIndex = 0
-      m.redraw()
-    }).catch(function () {
-      state.formError = 'Could not restore the default groups.'
-      m.redraw()
-    })
   }
 
   function dateStamp() {
@@ -1004,8 +978,6 @@
 
     var byId = {}
     for (var n = 0; n < items.length; n++) byId[items[n].kind + ':' + items[n].key] = items[n]
-
-    // Keep selected items visible even if they are not in the loaded lists.
     for (var selectedId in form.conditions) {
       if (byId[selectedId]) continue
       var selected = form.conditions[selectedId]
@@ -1019,7 +991,43 @@
       byId[selectedId] = fallback
     }
 
-    // Group regions under their macro regions.
+    function rangeFields(cond) {
+      return m('.ethnic-groups-item-range', [
+        m('label.ethnic-groups-inline-field', [
+          m('span', 'Min'),
+          m('input.ethnic-groups-range-input', {
+            type: 'number', min: 0, max: 100, value: cond.min,
+            oninput: function (e) { cond.min = e.target.value }
+          })
+        ]),
+        m('label.ethnic-groups-inline-field', [
+          m('span', 'Max'),
+          m('input.ethnic-groups-range-input', {
+            type: 'number', min: 0, max: 100, value: cond.max, placeholder: 'None',
+            oninput: function (e) { cond.max = e.target.value }
+          })
+        ])
+      ])
+    }
+
+    var selectedIds = Object.keys(form.conditions)
+    var selectedRows = selectedIds.map(function (id) {
+      var cond = form.conditions[id]
+      var item = byId[id] || { kind: cond.kind, key: cond.key, name: cond.kind === 'macro' ? titleize(cond.key) : cond.key }
+      return m('.ethnic-groups-region-row', { key: 'sel:' + id }, [
+        m('.ethnic-groups-selected-name', [
+          m('span', item.name),
+          item.kind === 'macro' ? m('span.ethnic-groups-macro-tag', 'Macro-region') : null
+        ]),
+        rangeFields(cond),
+        m('button.ethnic-groups-remove-btn', {
+          title: 'Remove',
+          onclick: function () { delete form.conditions[id]; m.redraw() }
+        }, '\u00D7')
+      ])
+    })
+
+    // Group unselected regions under their macro regions for the add list.
     var groupsByKey = {}
     var groups = []
     for (var mi = 0; mi < items.length; mi++) {
@@ -1051,107 +1059,95 @@
     groups.sort(function (a, b) { return a.name.localeCompare(b.name) })
 
     var query = String(form.search || '').toLowerCase()
-    var visibleGroups = []
-    for (var vi = 0; vi < groups.length; vi++) {
-      var g = groups[vi]
-      var macroSelected = !!(g.macroItem && form.conditions['macro:' + g.key])
-      var macroMatches = !!g.macroItem && (!query || g.macroItem.name.toLowerCase().indexOf(query) !== -1)
-      var visibleRegions = g.regions.filter(function (region) {
-        var id = 'region:' + region.key
-        return macroMatches || !query || region.name.toLowerCase().indexOf(query) !== -1 || !!form.conditions[id]
-      })
-      if (query) {
-        if (!macroMatches && !macroSelected && !visibleRegions.length) continue
-      } else {
-        if (!g.macroItem && !visibleRegions.length) continue
-      }
-      visibleGroups.push({ group: g, regions: visibleRegions })
-    }
+    var showFullList = !selectedIds.length || !!query || !!form.showAllAdd
+    var addBody
 
-    function rangeFields(cond) {
-      return m('.ethnic-groups-item-range', [
-        m('label.ethnic-groups-inline-field', [
-          m('span', 'Min'),
-          m('input.ethnic-groups-range-input', {
-            type: 'number', min: 0, max: 100, value: cond.min,
-            oninput: function (e) { cond.min = e.target.value }
-          })
-        ]),
-        m('label.ethnic-groups-inline-field', [
-          m('span', 'Max'),
-          m('input.ethnic-groups-range-input', {
-            type: 'number', min: 0, max: 100, value: cond.max, placeholder: 'None',
-            oninput: function (e) { cond.max = e.target.value }
-          })
-        ])
+    if (!showFullList) {
+      addBody = m('.ethnic-groups-add-hint', [
+        m('span', 'Search above to add more regions or macro regions.'),
+        m('button.ethnic-groups-mini-btn', {
+          onclick: function () { form.showAllAdd = true; m.redraw() }
+        }, 'Browse all')
       ])
-    }
-
-    var listBody
-    if (state.availableRegionsLoading && !items.length) {
-      listBody = m('.ethnic-groups-manager-empty', 'Loading regions\u2026')
-    } else if (!visibleGroups.length) {
-      listBody = m('.ethnic-groups-manager-empty', items.length
-        ? (query ? 'No regions match your search.' : 'No regions available.')
-        : 'No regions available for this version.')
+    } else if (state.availableRegionsLoading && !items.length) {
+      addBody = m('.ethnic-groups-manager-empty', 'Loading regions\u2026')
     } else {
-      listBody = visibleGroups.map(function (entry) {
-        var g = entry.group
-        var rows = []
-        if (g.macroItem) {
-          var macroId = 'macro:' + g.key
-          var macroCond = form.conditions[macroId]
-          rows.push(m('.ethnic-groups-region-row.ethnic-groups-macro-group-title', { key: 'group:' + g.key }, [
-            m('label.ethnic-groups-region-check', [
-              m('input', {
-                type: 'checkbox',
-                checked: !!macroCond,
-                onchange: function (e) {
-                  if (e.target.checked) {
-                    form.conditions[macroId] = { kind: 'macro', key: g.key, min: 0, max: '' }
-                  } else {
-                    delete form.conditions[macroId]
-                  }
-                  m.redraw()
-                }
-              }),
-              m('span', g.name),
-              m('span.ethnic-groups-macro-tag', 'Macro')
-            ]),
-            macroCond ? rangeFields(macroCond) : null
-          ]))
-        } else {
-          rows.push(m('.ethnic-groups-macro-group-title', { key: 'group:other' }, g.name))
-        }
-
-        var regionRows = entry.regions.map(function (region) {
+      var visibleGroups = []
+      for (var vi = 0; vi < groups.length; vi++) {
+        var g = groups[vi]
+        var macroSelected = !!(g.macroItem && form.conditions['macro:' + g.key])
+        var macroMatches = !!g.macroItem && (!query || g.macroItem.name.toLowerCase().indexOf(query) !== -1)
+        var unselectedRegions = g.regions.filter(function (region) {
           var id = 'region:' + region.key
-          var cond = form.conditions[id]
-          return m('.ethnic-groups-region-row.ethnic-groups-macro-child', { key: id }, [
-            m('label.ethnic-groups-region-check', [
+          if (form.conditions[id]) return false
+          return macroMatches || !query || region.name.toLowerCase().indexOf(query) !== -1
+        })
+        if (query) {
+          if (!macroMatches && !unselectedRegions.length) continue
+        } else {
+          if (g.macroItem) {
+            if (macroSelected && !unselectedRegions.length) continue
+          } else if (!unselectedRegions.length) {
+            continue
+          }
+        }
+        visibleGroups.push({ group: g, macroSelected: macroSelected, regions: unselectedRegions })
+      }
+
+      if (!visibleGroups.length) {
+        addBody = m('.ethnic-groups-manager-empty', items.length
+          ? (query ? 'No regions match your search.' : 'All regions are selected.')
+          : 'No regions available for this version.')
+      } else {
+        addBody = visibleGroups.map(function (entry) {
+          var g = entry.group
+          var rows = []
+          if (g.macroItem) {
+            if (entry.macroSelected) {
+              rows.push(m('.ethnic-groups-macro-group-title', { key: 'group:' + g.key }, [
+                m('span', g.name),
+                m('span.ethnic-groups-macro-tag', 'Macro-region')
+              ]))
+            } else {
+              var macroId = 'macro:' + g.key
+              rows.push(m('label.ethnic-groups-region-check.ethnic-groups-macro-group-title', { key: 'group:' + g.key }, [
+                m('input', {
+                  type: 'checkbox',
+                  checked: false,
+                  onchange: function (e) {
+                    if (!e.target.checked) return
+                    form.conditions[macroId] = { kind: 'macro', key: g.key, min: 0, max: '' }
+                    m.redraw()
+                  }
+                }),
+                m('span', g.name),
+                m('span.ethnic-groups-macro-tag', 'Macro-region')
+              ]))
+            }
+          } else {
+            rows.push(m('.ethnic-groups-macro-group-title', { key: 'group:other' }, g.name))
+          }
+
+          var regionRows = entry.regions.map(function (region) {
+            var id = 'region:' + region.key
+            return m('label.ethnic-groups-region-check.ethnic-groups-macro-child', { key: id }, [
               m('input', {
                 type: 'checkbox',
-                checked: !!cond,
+                checked: false,
                 onchange: function (e) {
-                  if (e.target.checked) {
-                    form.conditions[id] = { kind: 'region', key: region.key, min: 0, max: '' }
-                  } else {
-                    delete form.conditions[id]
-                  }
+                  if (!e.target.checked) return
+                  form.conditions[id] = { kind: 'region', key: region.key, min: 0, max: '' }
                   m.redraw()
                 }
               }),
               m('span', region.name)
-            ]),
-            cond ? rangeFields(cond) : null
-          ])
+            ])
+          })
+
+          return m('.ethnic-groups-macro-group', { key: g.key || 'other' }, rows.concat(regionRows))
         })
-
-        return m('.ethnic-groups-macro-group', { key: g.key || 'other' }, rows.concat(regionRows))
-      })
+      }
     }
-
-    var selectedCount = Object.keys(form.conditions).length
 
     return m('.ethnic-groups-form', [
       m('label.ethnic-groups-field', [
@@ -1164,14 +1160,18 @@
       ]),
       m('.ethnic-groups-condition', [
         m('.ethnic-groups-condition-head', [
-          m('.ethnic-groups-condition-title', 'Regions & macro regions (' + selectedCount + ' selected)')
+          m('.ethnic-groups-condition-title', 'Selected (' + selectedIds.length + ')')
         ]),
+        selectedRows.length
+          ? m('.ethnic-groups-region-list.ethnic-groups-selected-list', selectedRows)
+          : m('.ethnic-groups-manager-empty', 'Nothing selected yet.'),
+        m('.ethnic-groups-add-divider', 'Add'),
         m('input.ethnic-groups-input', {
           placeholder: 'Search regions and macro regions\u2026',
           value: form.search || '',
           oninput: function (e) { form.search = e.target.value; m.redraw() }
         }),
-        m('.ethnic-groups-region-list', listBody)
+        m('.ethnic-groups-region-list', addBody)
       ]),
       m('label.ethnic-groups-check', [
         m('input', {
@@ -1202,7 +1202,7 @@
     }
     var parts = []
     if (regions) parts.push(regions + ' region' + (regions === 1 ? '' : 's'))
-    if (macros) parts.push(macros + ' macro' + (macros === 1 ? '' : 's'))
+    if (macros) parts.push(macros + ' macro-region' + (macros === 1 ? '' : 's'))
     if (!parts.length) parts.push('No conditions')
     if (group.onlySelected) parts.push('only')
     return parts.join(' \u00b7 ')
@@ -1217,17 +1217,14 @@
       m('button.ethnic-groups-mini-btn', {
         onclick: function () { openAddForm(vnode) }
       }, 'Add group'),
-      m('button.ethnic-groups-mini-btn', {
-        title: 'Export ethnic groups',
-        onclick: function () { exportEthnicGroups(vnode) }
-      }, 'Export'),
-      m('button.ethnic-groups-mini-btn', {
+      m('button.ethnic-groups-mini-btn.ethnic-groups-icon-btn', {
         title: 'Import ethnic groups',
         onclick: function () { importEthnicGroups(vnode) }
-      }, 'Import'),
-      state.custom ? m('button.ethnic-groups-mini-btn', {
-        onclick: function () { resetGroups(vnode) }
-      }, 'Reset') : null
+      }, [m.trust('<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>'), m('span', 'Import')]),
+      m('button.ethnic-groups-mini-btn.ethnic-groups-icon-btn', {
+        title: 'Export ethnic groups',
+        onclick: function () { exportEthnicGroups(vnode) }
+      }, [m.trust('<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>'), m('span', 'Export')])
     ])
 
     var message = state.managerMessage

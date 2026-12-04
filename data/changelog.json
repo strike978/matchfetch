@@ -1,6 +1,13 @@
 {
   "entries": [
     {
+      "version": "2.5.2",
+      "date": "December 4, 2026",
+      "changes": [
+        "Selected regions and macro-regions now stay pinned at the top of the Ethnic Groups editor, and the full add list collapses until you search or choose Browse all."
+      ]
+    },
+    {
       "version": "2.5.1",
       "date": "December 4, 2026",
       "changes": [
